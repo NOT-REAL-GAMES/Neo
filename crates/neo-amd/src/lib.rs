@@ -13,15 +13,8 @@ pub mod oracle;
 /// GFX10 opcode numbers, generated from LLVM 21 by tools/gen_ops.py.
 pub(crate) mod ops;
 
-/// amd-direct's libdrm_amdgpu wrapper and PM4 compute packets (read-only include until amd-direct is a library crate).
-pub mod hw {
-    #[allow(dead_code)]
-    #[path = "/home/tremor/amd-direct/src/amdgpu.rs"]
-    pub mod amdgpu;
-    #[allow(dead_code)]
-    #[path = "/home/tremor/amd-direct/src/pm4.rs"]
-    pub mod pm4;
-}
+/// amd-direct's libdrm_amdgpu wrapper and PM4 compute packets.
+pub use amd_direct as hw;
 
 /// The Ryzen 7900X iGPU (gfx1036). Neo's AMD path never opens the NVIDIA card.
 pub const IGPU_RENDER_NODE: &str = "/dev/dri/by-path/pci-0000:6b:00.0-render";
