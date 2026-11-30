@@ -17,7 +17,7 @@ fn main() -> Result<(), String> {
     for l in neo_amd::llvm::disassemble(&code, "gfx1036")? {
         println!("  {l}");
     }
-    let k = Kernel { name: "global_ids".into(), code, vgprs: 5, sgprs: 10, lds_bytes: 0, params_bytes: 8 };
+    let k = Kernel { name: "global_ids".into(), code, vgprs: 5, sgprs: 10, lds_bytes: 0, params_bytes: 8, params: vec![] };
 
     let gpu = Gpu::open_igpu()?;
     println!("device: {}", gpu.dev.name());

@@ -15,7 +15,7 @@ EX = {
           "s_max_u32 s1, s2, s3", "s_cselect_b32 s1, s2, s3", "s_and_b32 s1, s2, s3", "s_or_b32 s1, s2, s3",
           "s_xor_b32 s1, s2, s3", "s_andn2_b32 s1, s2, s3", "s_orn2_b32 s1, s2, s3", "s_lshl_b32 s1, s2, s3",
           "s_lshr_b32 s1, s2, s3", "s_ashr_i32 s1, s2, s3", "s_mul_i32 s1, s2, s3", "s_mul_hi_u32 s1, s2, s3",
-          "s_bfe_u32 s1, s2, s3"],
+          "s_bfe_u32 s1, s2, s3", "s_xnor_b32 s1, s2, s3", "s_nand_b32 s1, s2, s3"],
  "SOPK": ["s_movk_i32 s1, 0x10", "s_addk_i32 s1, 0x10", "s_mulk_i32 s1, 0x10"],
  "SOP1": ["s_mov_b32 s1, s2", "s_mov_b64 s[2:3], s[4:5]", "s_not_b32 s1, s2", "s_and_saveexec_b32 s1, s2",
           "s_or_saveexec_b32 s1, s2", "s_andn2_saveexec_b32 s1, s2", "s_brev_b32 s1, s2", "s_ff1_i32_b32 s1, s2",
@@ -37,7 +37,7 @@ EX = {
           "v_mov_b32", "v_cvt_f32_i32", "v_cvt_f32_u32", "v_cvt_u32_f32", "v_cvt_i32_f32", "v_fract_f32",
           "v_trunc_f32", "v_ceil_f32", "v_rndne_f32", "v_floor_f32", "v_exp_f32", "v_log_f32", "v_rcp_f32",
           "v_rcp_iflag_f32", "v_rsq_f32", "v_sqrt_f32", "v_sin_f32", "v_cos_f32", "v_not_b32", "v_bfrev_b32",
-          "v_cvt_f32_ubyte0"]] + ["v_readfirstlane_b32 s1, v2"],
+          "v_cvt_f32_ubyte0"]] + ["v_readfirstlane_b32 s1, v2", "v_nop"],
  "VOPC": [f"{n}_e32 vcc_lo, v1, v2" for n in [
           f"v_cmp_{c}_{t}" for t in ["f32", "i32", "u32"] for c in ["lt", "eq", "le", "gt", "lg" if t == "f32" else "ne", "ge"]]
           + ["v_cmp_neq_f32", "v_cmp_nlt_f32", "v_cmp_u_f32", "v_cmp_o_f32"]],

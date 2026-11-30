@@ -28,12 +28,21 @@ pub struct Kernel {
     pub lds_bytes: u32,
     /// Byte size of the declared parameters (hidden launch fields follow, aligned to 4).
     pub params_bytes: u32,
+    pub params: Vec<neo_lang::ir::Param>,
 }
 
 impl Kernel {
     pub fn hidden_offset(&self) -> u32 {
         self.params_bytes.next_multiple_of(4)
     }
+}
+
+/// COMPUTE_PGM_RSRC1 (wave32): VGPR blocks of 8, FLOAT_MODE 0xF0 (round to nearest, f32 and
+/// f16/f64 denormals kept, as CUDA without fast-math and LLVM's default), DX10_CLAMP, IEEE_MODE,
+/// MEM_ORDERED.
+pub fn rsrc1(vgprs: u32) -> u32 {
+    let blocks = vgprs.max(1).div_ceil(8) - 1;
+    blocks | (0xF0 << 12) | (1 << 21) | (1 << 23) | (1 << 30)
 }
 
 pub struct Gpu {
@@ -55,8 +64,17 @@ impl Gpu {
     /// Runs `k` over `groups` workgroups of `block` threads. `params` are the packed parameter
     /// bytes (pointers as u64 GPU addresses); `bos` every buffer the kernel touches.
     pub fn launch(&self, k: &Kernel, params: &[u8], groups: [u32; 3], block: [u32; 3], bos: &[&Buffer]) -> Result<Duration, String> {
+        let lds_blocks = k.lds_bytes.div_ceil(512);
+        let rsrc2 = pm4::rsrc2(USER_SGPRS, [true, true, true], 2) | (lds_blocks << 15);
+        self.launch_raw(k, params, groups, block, rsrc1(k.vgprs), rsrc2, 0, bos)
+    }
+
+    /// `launch` with explicit RSRC1/RSRC2 and `user_prefix` zero user-SGPR dwords before the
+    /// kernarg pointer (for code from other compilers, e.g. the LLVM oracle).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_raw(&self, k: &Kernel, params: &[u8], groups: [u32; 3], block: [u32; 3], rsrc1: u32, rsrc2: u32, user_prefix: u32, bos: &[&Buffer]) -> Result<Duration, String> {
         assert_eq!(params.len() as u32, k.params_bytes, "parameter bytes do not match the kernel signature");
-        // The CP prefetches past s_endpgm; pad with s_code_end-style zeros.
+        // The CP prefetches past s_endpgm; leave zeroed room after the code.
         let mut code = self.alloc((k.code.len() * 4 + 256) as u64)?;
         code.dwords()[..k.code.len()].copy_from_slice(&k.code);
         let mut args = params.to_vec();
@@ -66,19 +84,9 @@ impl Gpu {
         }
         let mut kernarg = self.alloc(args.len() as u64)?;
         kernarg.write(0, &args);
-
-        let lds_blocks = k.lds_bytes.div_ceil(512);
-        let rsrc2 = pm4::rsrc2(USER_SGPRS, [true, true, true], 2) | (lds_blocks << 15);
-        let d = pm4::Dispatch {
-            code_va: code.va,
-            rsrc1: pm4::rsrc1(k.vgprs, true),
-            rsrc2,
-            rsrc3: 0,
-            threads: block,
-            groups,
-            user_data: vec![kernarg.va as u32, (kernarg.va >> 32) as u32],
-            wave32: true,
-        };
+        let mut user_data = vec![0u32; user_prefix as usize];
+        user_data.extend([kernarg.va as u32, (kernarg.va >> 32) as u32]);
+        let d = pm4::Dispatch { code_va: code.va, rsrc1, rsrc2, rsrc3: 0, threads: block, groups, user_data, wave32: true };
         let ctx = self.dev.context()?;
         let mut s = pm4::Stream::default();
         d.emit(&mut s);

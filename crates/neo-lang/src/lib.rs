@@ -1,4 +1,5 @@
 pub mod body;
+pub mod ir;
 
 use std::fmt;
 

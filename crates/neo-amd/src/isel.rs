@@ -1,0 +1,1073 @@
+//! neo IR -> GFX10-form machine code: instruction selection, EXEC-mask control flow, wait
+//! counts, linear-scan register allocation, hazard fix-ups.
+//!
+//! Values that are the same in every lane (parameters, block ids, block sizes, constants and
+//! arithmetic on them) live in SGPRs and use the scalar ALU; per-lane values live in VGPRs.
+//! Booleans are wave32 lane masks in SGPRs. Mutable variables are VGPRs (lane masks for bool),
+//! written under the current EXEC mask, so divergent assignments merge without phi nodes.
+//!
+//! Divergent control flow: `if` saves EXEC and ANDs in the condition; lanes that `return`,
+//! `break` or `continue` are collected in masks and kept off when EXEC is restored at the end of
+//! each region; a region whose EXEC becomes empty is skipped with `s_cbranch_execz`.
+
+use crate::asm::{Asm, Label, Opnd, Opnd::*};
+use crate::kernel::{FIRST_FREE_SGPR, FIRST_FREE_VGPR, Kernel, SGPR_TGID, VGPR_TID};
+use neo_lang::ir::{Bin, Builtin, Cmp, Func, Math, Node, Op, Ty, Un, Val, Var};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct VR(u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cls {
+    S,
+    V,
+}
+
+/// A machine operand: a virtual register (32-bit, or the first of an SGPR pair) or a fixed one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MO {
+    R(VR),
+    P(Opnd),
+}
+
+#[derive(Clone, Debug)]
+enum MI {
+    Sop2(&'static str, MO, MO, MO),
+    Sop1(&'static str, MO, MO),
+    Smem(&'static str, VR, u32),
+    Vop1(&'static str, MO, MO),
+    Vop2(&'static str, MO, MO, MO),
+    Vop3(&'static str, MO, Vec<MO>, u32),
+    Vop3b(&'static str, MO, MO, Vec<MO>),
+    /// name, vdst, vaddr (32-bit offset), saddr pair, imm offset
+    Gload(&'static str, MO, MO, VR, i32),
+    /// name, vaddr, data, saddr pair, imm offset
+    Gstore(&'static str, MO, MO, VR, i32),
+    Branch(&'static str, Label),
+    Bind(Label),
+    LoopBegin,
+    LoopEnd,
+    Wait { vm: bool, lgkm: bool },
+    End,
+}
+
+impl MI {
+    /// (defs, uses) virtual registers.
+    fn regs(&self) -> (Vec<VR>, Vec<VR>) {
+        let r = |m: &MO| match m {
+            MO::R(v) => Some(*v),
+            MO::P(_) => None,
+        };
+        let rs = |ms: &[MO]| ms.iter().filter_map(r).collect::<Vec<_>>();
+        match self {
+            MI::Sop2(_, d, a, b) | MI::Vop2(_, d, a, b) => (rs(&[*d]), rs(&[*a, *b])),
+            MI::Sop1(_, d, a) | MI::Vop1(_, d, a) => (rs(&[*d]), rs(&[*a])),
+            MI::Smem(_, d, _) => (vec![*d], vec![]),
+            MI::Vop3(_, d, s, _) => (rs(&[*d]), rs(s)),
+            MI::Vop3b(_, d, sd, s) => (rs(&[*d, *sd]), rs(s)),
+            MI::Gload(_, d, a, s, _) => (rs(&[*d]), [rs(&[*a]), vec![*s]].concat()),
+            MI::Gstore(_, a, dat, s, _) => (vec![], [rs(&[*a, *dat]), vec![*s]].concat()),
+            _ => (vec![], vec![]),
+        }
+    }
+}
+
+/// Where an IR value lives.
+#[derive(Clone, Debug)]
+enum Loc {
+    /// A constant; `bool` = interpret as f32 when it becomes an operand.
+    Imm(u32, bool),
+    S(VR),
+    V(VR),
+    /// A fixed register (thread ids, workgroup ids).
+    Fixed(Opnd),
+    /// A wave32 lane mask in an SGPR.
+    Mask(VR),
+    /// A global pointer: SGPR pair base + 32-bit byte offset.
+    Ptr(VR, Box<Loc>),
+}
+
+impl Loc {
+    fn uniform(&self) -> bool {
+        matches!(self, Loc::Imm(..) | Loc::S(_)) || matches!(self, Loc::Fixed(S(_)))
+    }
+    fn is_vgpr(&self) -> bool {
+        matches!(self, Loc::V(_)) || matches!(self, Loc::Fixed(V(_)))
+    }
+}
+
+struct Region {
+    exit: Label,
+}
+
+struct LoopCx {
+    brk: VR,
+    cont: VR,
+}
+
+struct Sel<'f> {
+    f: &'f Func,
+    mi: Vec<MI>,
+    vrs: Vec<(Cls, u8)>,
+    loc: HashMap<Val, Loc>,
+    vars: HashMap<Var, VR>,
+    uses: HashMap<Val, u32>,
+    builtins: HashMap<(Builtin, u8), VR>,
+    ret: Option<VR>,
+    regions: Vec<Region>,
+    loops: Vec<LoopCx>,
+    next_label: u32,
+}
+
+type R<T> = Result<T, String>;
+
+pub fn compile(f: &Func) -> R<Kernel> {
+    let mut s = Sel {
+        f,
+        mi: vec![],
+        vrs: vec![],
+        loc: HashMap::new(),
+        vars: HashMap::new(),
+        uses: HashMap::new(),
+        builtins: HashMap::new(),
+        ret: None,
+        regions: vec![],
+        loops: vec![],
+        next_label: 0,
+    };
+    count_uses(&f.body, &mut s.uses);
+    if has_return(&f.body) {
+        let r = s.sreg();
+        s.mi.push(MI::Sop1("s_mov_b32", MO::R(r), MO::P(I(0))));
+        s.ret = Some(r);
+    }
+    let end = s.label();
+    s.regions.push(Region { exit: end });
+    s.nodes(&f.body)?;
+    s.mi.push(MI::Bind(end));
+    s.mi.push(MI::End);
+    let mi = insert_waits(s.mi);
+    let (assign, vgprs, sgprs) = allocate(&mi, &s.vrs)?;
+    let code = emit(&mi, &assign, &s.vrs, s.next_label)?;
+    Ok(Kernel { name: f.name.clone(), code, vgprs, sgprs, lds_bytes: 0, params_bytes: f.params_bytes, params: f.params.clone() })
+}
+
+fn count_uses(nodes: &[Node], u: &mut HashMap<Val, u32>) {
+    fn add(u: &mut HashMap<Val, u32>, v: &Val) {
+        *u.entry(*v).or_insert(0) += 1;
+    }
+    for n in nodes {
+        match n {
+            Node::Def(_, op) => match op {
+                Op::Un(_, a) | Op::Conv(a) | Op::Load(a) | Op::Math(_, a) => add(u, a),
+                Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::PtrAdd(a, b) => {
+                    add(u, a);
+                    add(u, b);
+                }
+                Op::Select(c, a, b) => {
+                    add(u, c);
+                    add(u, a);
+                    add(u, b);
+                }
+                _ => {}
+            },
+            Node::Store { ptr, val } => {
+                add(u, ptr);
+                add(u, val);
+            }
+            Node::WriteVar(_, v) => add(u, v),
+            Node::If { cond, then, els } => {
+                add(u, cond);
+                count_uses(then, u);
+                count_uses(els, u);
+            }
+            Node::Loop { body, latch } => {
+                count_uses(body, u);
+                count_uses(latch, u);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn has_return(nodes: &[Node]) -> bool {
+    nodes.iter().any(|n| match n {
+        Node::Return => true,
+        Node::If { then, els, .. } => has_return(then) || has_return(els),
+        Node::Loop { body, latch } => has_return(body) || has_return(latch),
+        _ => false,
+    })
+}
+
+const EXEC: MO = MO::P(ExecLo);
+
+impl Sel<'_> {
+    fn vr(&mut self, c: Cls, size: u8) -> VR {
+        self.vrs.push((c, size));
+        VR(self.vrs.len() as u32 - 1)
+    }
+    fn sreg(&mut self) -> VR {
+        self.vr(Cls::S, 1)
+    }
+    fn vreg(&mut self) -> VR {
+        self.vr(Cls::V, 1)
+    }
+    fn label(&mut self) -> Label {
+        self.next_label += 1;
+        Label(self.next_label)
+    }
+    fn get(&self, v: Val) -> Loc {
+        self.loc.get(&v).cloned().unwrap_or_else(|| panic!("value %{} used before definition", v.0))
+    }
+
+    /// A 32-bit source operand for `loc` (constants inline or literal).
+    fn mo(&mut self, l: &Loc) -> R<MO> {
+        Ok(match l {
+            Loc::Imm(b, true) => MO::P(F(f32::from_bits(*b))),
+            Loc::Imm(b, false) => MO::P(I(*b as i32)),
+            Loc::S(r) | Loc::V(r) | Loc::Mask(r) => MO::R(*r),
+            Loc::Fixed(o) => MO::P(*o),
+            Loc::Ptr(..) => return Err("a pointer used as a number".into()),
+        })
+    }
+    /// The operand in a VGPR, copying if needed.
+    fn in_vgpr(&mut self, l: &Loc) -> R<MO> {
+        if l.is_vgpr() {
+            return self.mo(l);
+        }
+        let src = self.mo(l)?;
+        let d = self.vreg();
+        self.mi.push(MI::Vop1("v_mov_b32", MO::R(d), src));
+        Ok(MO::R(d))
+    }
+    /// A lane-mask operand (bool constants become 0 / all lanes).
+    fn mask(&mut self, l: &Loc) -> R<MO> {
+        match l {
+            Loc::Mask(r) => Ok(MO::R(*r)),
+            Loc::Imm(b, _) => Ok(MO::P(I(if *b != 0 { -1 } else { 0 }))),
+            _ => Err("expected a bool".into()),
+        }
+    }
+
+    /// Makes VOP3 sources legal on GFX10: at most two constant-bus reads (distinct SGPRs plus
+    /// one literal). Extra ones are copied to VGPRs, never the lane mask in `keep`.
+    fn legal3(&mut self, srcs: Vec<MO>, keep: Option<usize>) -> Vec<MO> {
+        let mut out = srcs.clone();
+        let mut bus: Vec<MO> = vec![];
+        let order: Vec<usize> = match keep {
+            Some(k) => std::iter::once(k).chain((0..srcs.len()).filter(|i| *i != k)).collect(),
+            None => (0..srcs.len()).collect(),
+        };
+        for i in order {
+            let m = srcs[i];
+            let on_bus = match m {
+                MO::R(r) => self.vrs[r.0 as usize].0 == Cls::S,
+                MO::P(V(_)) => false,
+                MO::P(p) => p.src().0 > 255 || p.src().1.is_some() || matches!(p, S(_) | VccLo | ExecLo | M0),
+            };
+            if !on_bus || bus.contains(&m) {
+                continue;
+            }
+            let is_lit = matches!(m, MO::P(p) if p.src().1.is_some());
+            let lit_used = bus.iter().any(|b| matches!(b, MO::P(p) if p.src().1.is_some()));
+            if bus.len() < 2 && !(is_lit && lit_used) {
+                bus.push(m);
+            } else {
+                let d = self.vreg();
+                self.mi.push(MI::Vop1("v_mov_b32", MO::R(d), m));
+                out[i] = MO::R(d);
+            }
+        }
+        out
+    }
+
+    /// Two-source VALU op: VOP2 when the second source is a VGPR, VOP3 otherwise.
+    /// `commutes` lets it swap sources to reach the VOP2 form.
+    fn valu2(&mut self, name: &'static str, a: &Loc, b: &Loc, commutes: bool) -> R<Loc> {
+        let (a, b) = if commutes && !b.is_vgpr() && a.is_vgpr() { (b, a) } else { (a, b) };
+        let (ma, mb) = (self.mo(a)?, self.mo(b)?);
+        let d = self.vreg();
+        if b.is_vgpr() {
+            self.mi.push(MI::Vop2(name, MO::R(d), ma, mb));
+        } else {
+            let s = self.legal3(vec![ma, mb], None);
+            self.mi.push(MI::Vop3(name, MO::R(d), s, 0));
+        }
+        Ok(Loc::V(d))
+    }
+
+    fn vop3(&mut self, name: &'static str, srcs: Vec<MO>, neg: u32) -> VR {
+        let s = self.legal3(srcs, None);
+        let d = self.vreg();
+        self.mi.push(MI::Vop3(name, MO::R(d), s, neg));
+        d
+    }
+
+    fn salu2(&mut self, name: &'static str, a: &Loc, b: &Loc) -> R<Loc> {
+        let (ma, mb) = (self.mo(a)?, self.mo(b)?);
+        let d = self.sreg();
+        self.mi.push(MI::Sop2(name, MO::R(d), ma, mb));
+        Ok(Loc::S(d))
+    }
+
+    fn kernarg(&mut self, name: &'static str, size: u8, offset: u32) -> VR {
+        let d = self.vr(Cls::S, size);
+        self.mi.push(MI::Smem(name, d, offset));
+        d
+    }
+
+    // ---------------------------------------------------------------- values
+
+    fn def(&mut self, v: Val, op: &Op) -> R<()> {
+        let pure = !matches!(op, Op::Load(_));
+        if self.uses.get(&v).copied().unwrap_or(0) == 0 && pure {
+            return Ok(());
+        }
+        let ty = self.f.ty(v).clone();
+        let l = match op {
+            Op::Const(bits) => Loc::Imm(*bits, ty == Ty::F32),
+            Op::Param(i) => {
+                let p = &self.f.params[*i as usize];
+                match &p.ty {
+                    Ty::Ptr(..) => Loc::Ptr(self.kernarg("s_load_dwordx2", 2, p.offset), Box::new(Loc::Imm(0, false))),
+                    Ty::Bool => {
+                        let s = self.kernarg("s_load_dword", 1, p.offset);
+                        self.cmp(Cmp::Ne, &Ty::U32, &Loc::S(s), &Loc::Imm(0, false))?
+                    }
+                    _ => Loc::S(self.kernarg("s_load_dword", 1, p.offset)),
+                }
+            }
+            Op::Builtin(b, axis) => match b {
+                Builtin::ThreadId => Loc::Fixed(V(VGPR_TID[*axis as usize])),
+                Builtin::BlockId => Loc::Fixed(S(SGPR_TGID[*axis as usize])),
+                Builtin::BlockDim | Builtin::GridDim => {
+                    let key = (*b, *axis);
+                    let r = match self.builtins.get(&key) {
+                        Some(r) => *r,
+                        None => {
+                            let base = (self.f.params_bytes.next_multiple_of(4)) + if *b == Builtin::GridDim { 12 } else { 0 };
+                            let r = self.kernarg("s_load_dword", 1, base + 4 * *axis as u32);
+                            self.builtins.insert(key, r);
+                            r
+                        }
+                    };
+                    Loc::S(r)
+                }
+            },
+            Op::Un(k, a) => self.un(*k, &ty, &self.get(*a))?,
+            Op::Bin(k, a, b) => {
+                let (la, lb) = (self.get(*a), self.get(*b));
+                self.bin(*k, &ty, &la, &lb)?
+            }
+            Op::Cmp(k, a, b) => {
+                let t = self.f.ty(*a).clone();
+                let (la, lb) = (self.get(*a), self.get(*b));
+                self.cmp(*k, &t, &la, &lb)?
+            }
+            Op::Select(c, a, b) => {
+                let (lc, la, lb) = (self.get(*c), self.get(*a), self.get(*b));
+                self.select(&ty, &lc, &la, &lb)?
+            }
+            Op::Conv(a) => {
+                let from = self.f.ty(*a).clone();
+                self.conv(&from, &ty, &self.get(*a))?
+            }
+            Op::PtrAdd(p, off) => match self.get(*p) {
+                Loc::Ptr(base, o) => {
+                    let off = self.get(*off);
+                    let sum = self.bin(Bin::Add, &Ty::U32, &o, &off)?;
+                    Loc::Ptr(base, Box::new(sum))
+                }
+                _ => return Err("pointer arithmetic on a pointer that is not a kernel parameter".into()),
+            },
+            Op::Load(p) => {
+                let elem = self.f.ty(*p).pointee().cloned().unwrap();
+                let name = match elem {
+                    Ty::U8 => "global_load_ubyte",
+                    Ty::I32 | Ty::U32 | Ty::F32 => "global_load_dword",
+                    t => return Err(format!("loads of {t} are not supported yet")),
+                };
+                let (base, vaddr, imm) = self.address(*p)?;
+                let d = self.vreg();
+                self.mi.push(MI::Gload(name, MO::R(d), vaddr, base, imm));
+                Loc::V(d)
+            }
+            Op::ReadVar(var) => {
+                let r = self.var_reg(*var);
+                if self.vrs[r.0 as usize].0 == Cls::S {
+                    let d = self.sreg();
+                    self.mi.push(MI::Sop1("s_mov_b32", MO::R(d), MO::R(r)));
+                    Loc::Mask(d)
+                } else {
+                    let d = self.vreg();
+                    self.mi.push(MI::Vop1("v_mov_b32", MO::R(d), MO::R(r)));
+                    Loc::V(d)
+                }
+            }
+            Op::Math(m, a) => {
+                let la = self.get(*a);
+                match m {
+                    Math::Abs => self.valu2("v_and_b32", &Loc::Imm(0x7FFF_FFFF, false), &la, true)?,
+                    Math::Floor | Math::Ceil | Math::Trunc => {
+                        let name = match m {
+                            Math::Floor => "v_floor_f32",
+                            Math::Ceil => "v_ceil_f32",
+                            _ => "v_trunc_f32",
+                        };
+                        let s = self.mo(&la)?;
+                        let d = self.vreg();
+                        self.mi.push(MI::Vop1(name, MO::R(d), s));
+                        Loc::V(d)
+                    }
+                    other => return Err(format!("{other:?} is not supported by the AMD backend yet")),
+                }
+            }
+        };
+        self.loc.insert(v, l);
+        Ok(())
+    }
+
+    fn var_reg(&mut self, var: Var) -> VR {
+        if let Some(r) = self.vars.get(&var) {
+            return *r;
+        }
+        let r = if self.f.vars[var.0 as usize].1 == Ty::Bool { self.sreg() } else { self.vreg() };
+        self.vars.insert(var, r);
+        r
+    }
+
+    /// Base SGPR pair, 32-bit VGPR offset operand and immediate offset for a pointer value.
+    fn address(&mut self, p: Val) -> R<(VR, MO, i32)> {
+        match self.get(p) {
+            Loc::Ptr(base, off) => {
+                if let Loc::Imm(k, _) = *off
+                    && k < 2048
+                {
+                    let z = self.in_vgpr(&Loc::Imm(0, false))?;
+                    return Ok((base, z, k as i32));
+                }
+                let v = self.in_vgpr(&off)?;
+                Ok((base, v, 0))
+            }
+            _ => Err("memory access through a pointer that is not a kernel parameter".into()),
+        }
+    }
+
+    fn un(&mut self, k: Un, ty: &Ty, a: &Loc) -> R<Loc> {
+        if let Loc::Imm(b, f) = a {
+            return Ok(match (k, ty) {
+                (Un::Neg, Ty::F32) => Loc::Imm(b ^ 0x8000_0000, true),
+                (Un::Neg, _) => Loc::Imm(b.wrapping_neg(), *f),
+                (Un::Not, Ty::Bool) => Loc::Imm((*b == 0) as u32, false),
+                (Un::Not, _) => Loc::Imm(!b, false),
+            });
+        }
+        Ok(match (k, ty) {
+            (Un::Not, Ty::Bool) => {
+                let m = self.mask(a)?;
+                let d = self.sreg();
+                self.mi.push(MI::Sop1("s_not_b32", MO::R(d), m));
+                Loc::Mask(d)
+            }
+            (Un::Neg, Ty::F32) => {
+                if a.uniform() {
+                    self.salu2("s_xor_b32", a, &Loc::Imm(0x8000_0000, false))?
+                } else {
+                    self.valu2("v_xor_b32", &Loc::Imm(0x8000_0000, false), a, true)?
+                }
+            }
+            (Un::Neg, _) => {
+                if a.uniform() {
+                    self.salu2("s_sub_u32", &Loc::Imm(0, false), a)?
+                } else {
+                    self.valu2("v_sub_nc_u32", &Loc::Imm(0, false), a, false)?
+                }
+            }
+            (Un::Not, _) => {
+                if a.uniform() {
+                    let s = self.mo(a)?;
+                    let d = self.sreg();
+                    self.mi.push(MI::Sop1("s_not_b32", MO::R(d), s));
+                    Loc::S(d)
+                } else {
+                    let s = self.mo(a)?;
+                    let d = self.vreg();
+                    self.mi.push(MI::Vop1("v_not_b32", MO::R(d), s));
+                    Loc::V(d)
+                }
+            }
+        })
+    }
+
+    fn bin(&mut self, k: Bin, ty: &Ty, a: &Loc, b: &Loc) -> R<Loc> {
+        if *ty == Ty::Bool {
+            let (ma, mb) = (self.mask(a)?, self.mask(b)?);
+            let name = match k {
+                Bin::And => "s_and_b32",
+                Bin::Or => "s_or_b32",
+                Bin::Xor => "s_xor_b32",
+                _ => return Err(format!("{k:?} on bool")),
+            };
+            let d = self.sreg();
+            self.mi.push(MI::Sop2(name, MO::R(d), ma, mb));
+            return Ok(Loc::Mask(d));
+        }
+        if *ty == Ty::F32 {
+            return self.fbin(k, a, b);
+        }
+        let signed = *ty == Ty::I32;
+        if let (Loc::Imm(x, _), Loc::Imm(y, _)) = (a, b) {
+            if let Some(v) = fold_int(k, *x, *y, signed) {
+                return Ok(Loc::Imm(v, false));
+            }
+        }
+        // Identities that keep pointer offsets clean.
+        match (k, a, b) {
+            (Bin::Add, Loc::Imm(0, _), x) | (Bin::Add | Bin::Sub, x, Loc::Imm(0, _)) | (Bin::Mul, x, Loc::Imm(1, _)) | (Bin::Mul, Loc::Imm(1, _), x) => {
+                return Ok(x.clone());
+            }
+            _ => {}
+        }
+        if a.uniform() && b.uniform() {
+            let name = match k {
+                Bin::Add => "s_add_u32",
+                Bin::Sub => "s_sub_u32",
+                Bin::Mul => "s_mul_i32",
+                Bin::Shl => "s_lshl_b32",
+                Bin::Shr if signed => "s_ashr_i32",
+                Bin::Shr => "s_lshr_b32",
+                Bin::And => "s_and_b32",
+                Bin::Or => "s_or_b32",
+                Bin::Xor => "s_xor_b32",
+                Bin::Min if signed => "s_min_i32",
+                Bin::Min => "s_min_u32",
+                Bin::Max if signed => "s_max_i32",
+                Bin::Max => "s_max_u32",
+                Bin::Div | Bin::Rem => return Err("integer division is not supported by the AMD backend yet".into()),
+            };
+            return self.salu2(name, a, b);
+        }
+        Ok(match k {
+            Bin::Add => self.valu2("v_add_nc_u32", a, b, true)?,
+            Bin::Sub => {
+                if b.is_vgpr() || !a.is_vgpr() {
+                    self.valu2("v_sub_nc_u32", a, b, false)?
+                } else {
+                    self.valu2("v_subrev_nc_u32", b, a, false)?
+                }
+            }
+            Bin::Mul => {
+                if let Loc::Imm(c, _) = b
+                    && c.is_power_of_two()
+                {
+                    return self.valu2("v_lshlrev_b32", &Loc::Imm(c.trailing_zeros(), false), a, false);
+                }
+                if let Loc::Imm(c, _) = a
+                    && c.is_power_of_two()
+                {
+                    return self.valu2("v_lshlrev_b32", &Loc::Imm(c.trailing_zeros(), false), b, false);
+                }
+                let (ma, mb) = (self.mo(a)?, self.mo(b)?);
+                Loc::V(self.vop3("v_mul_lo_u32", vec![ma, mb], 0))
+            }
+            // Shifts take the shift amount first ("rev" forms).
+            Bin::Shl => self.valu2("v_lshlrev_b32", b, a, false)?,
+            Bin::Shr if signed => self.valu2("v_ashrrev_i32", b, a, false)?,
+            Bin::Shr => self.valu2("v_lshrrev_b32", b, a, false)?,
+            Bin::And => self.valu2("v_and_b32", a, b, true)?,
+            Bin::Or => self.valu2("v_or_b32", a, b, true)?,
+            Bin::Xor => self.valu2("v_xor_b32", a, b, true)?,
+            Bin::Min if signed => self.valu2("v_min_i32", a, b, true)?,
+            Bin::Min => self.valu2("v_min_u32", a, b, true)?,
+            Bin::Max if signed => self.valu2("v_max_i32", a, b, true)?,
+            Bin::Max => self.valu2("v_max_u32", a, b, true)?,
+            Bin::Div | Bin::Rem => return Err("integer division is not supported by the AMD backend yet".into()),
+        })
+    }
+
+    fn fbin(&mut self, k: Bin, a: &Loc, b: &Loc) -> R<Loc> {
+        Ok(match k {
+            Bin::Add => self.valu2("v_add_f32", a, b, true)?,
+            Bin::Mul => self.valu2("v_mul_f32", a, b, true)?,
+            Bin::Min => self.valu2("v_min_f32", a, b, true)?,
+            Bin::Max => self.valu2("v_max_f32", a, b, true)?,
+            Bin::Sub => {
+                if b.is_vgpr() || !a.is_vgpr() {
+                    self.valu2("v_sub_f32", a, b, false)?
+                } else {
+                    self.valu2("v_subrev_f32", b, a, false)?
+                }
+            }
+            Bin::Div => self.fdiv(a, b)?,
+            other => return Err(format!("{other:?} on f32")),
+        })
+    }
+
+    /// Correctly rounded f32 division (IEEE, denormals on), the same sequence LLVM emits.
+    fn fdiv(&mut self, a: &Loc, b: &Loc) -> R<Loc> {
+        let a = self.in_vgpr(a)?;
+        let bo = self.mo(b)?;
+        let den = self.vreg();
+        let s = self.legal3(vec![bo, bo, a], None);
+        self.mi.push(MI::Vop3b("v_div_scale_f32", MO::R(den), MO::P(Null), s));
+        let num = self.vreg();
+        let s = self.legal3(vec![a, bo, a], None);
+        self.mi.push(MI::Vop3b("v_div_scale_f32", MO::R(num), MO::P(VccLo), s));
+        let r0 = self.vreg();
+        self.mi.push(MI::Vop1("v_rcp_f32", MO::R(r0), MO::R(den)));
+        let e0 = self.vop3("v_fma_f32", vec![MO::R(den), MO::R(r0), MO::P(F(1.0))], 0b001);
+        let r1 = self.vop3("v_fma_f32", vec![MO::R(e0), MO::R(r0), MO::R(r0)], 0);
+        let q0 = self.vop3("v_mul_f32", vec![MO::R(num), MO::R(r1)], 0);
+        let e1 = self.vop3("v_fma_f32", vec![MO::R(den), MO::R(q0), MO::R(num)], 0b001);
+        let q1 = self.vop3("v_fma_f32", vec![MO::R(e1), MO::R(r1), MO::R(q0)], 0);
+        let e2 = self.vop3("v_fma_f32", vec![MO::R(den), MO::R(q1), MO::R(num)], 0b001);
+        let fm = self.vop3("v_div_fmas_f32", vec![MO::R(e2), MO::R(r1), MO::R(q1)], 0);
+        let s = self.legal3(vec![MO::R(fm), bo, a], None);
+        let d = self.vreg();
+        self.mi.push(MI::Vop3("v_div_fixup_f32", MO::R(d), s, 0));
+        Ok(Loc::V(d))
+    }
+
+    fn cmp(&mut self, k: Cmp, t: &Ty, a: &Loc, b: &Loc) -> R<Loc> {
+        if *t == Ty::Bool {
+            let (ma, mb) = (self.mask(a)?, self.mask(b)?);
+            let d = self.sreg();
+            let name = if k == Cmp::Eq { "s_xnor_b32" } else { "s_xor_b32" };
+            self.mi.push(MI::Sop2(name, MO::R(d), ma, mb));
+            return Ok(Loc::Mask(d));
+        }
+        let sfx = match t {
+            Ty::F32 => "f32",
+            Ty::I32 => "i32",
+            _ => "u32",
+        };
+        let name: &'static str = match (k, sfx) {
+            (Cmp::Ne, "f32") => "v_cmp_neq_f32",
+            (k, s) => leak(format!(
+                "v_cmp_{}_{s}",
+                match k {
+                    Cmp::Eq => "eq",
+                    Cmp::Ne => "ne",
+                    Cmp::Lt => "lt",
+                    Cmp::Le => "le",
+                    Cmp::Gt => "gt",
+                    Cmp::Ge => "ge",
+                }
+            )),
+        };
+        let (ma, mb) = (self.mo(a)?, self.mo(b)?);
+        let s = self.legal3(vec![ma, mb], None);
+        let d = self.sreg();
+        self.mi.push(MI::Vop3(name, MO::R(d), s, 0));
+        Ok(Loc::Mask(d))
+    }
+
+    fn select(&mut self, ty: &Ty, c: &Loc, a: &Loc, b: &Loc) -> R<Loc> {
+        if let Loc::Imm(v, _) = c {
+            return Ok(if *v != 0 { a.clone() } else { b.clone() });
+        }
+        let mc = self.mask(c)?;
+        if *ty == Ty::Bool {
+            let (ma, mb) = (self.mask(a)?, self.mask(b)?);
+            let (t1, t2, d) = (self.sreg(), self.sreg(), self.sreg());
+            self.mi.push(MI::Sop2("s_and_b32", MO::R(t1), mc, ma));
+            self.mi.push(MI::Sop2("s_andn2_b32", MO::R(t2), mb, mc));
+            self.mi.push(MI::Sop2("s_or_b32", MO::R(d), MO::R(t1), MO::R(t2)));
+            return Ok(Loc::Mask(d));
+        }
+        let (ma, mb) = (self.mo(a)?, self.mo(b)?);
+        let s = self.legal3(vec![mb, ma, mc], Some(2));
+        let d = self.vreg();
+        self.mi.push(MI::Vop3("v_cndmask_b32", MO::R(d), s, 0));
+        Ok(Loc::V(d))
+    }
+
+    fn conv(&mut self, from: &Ty, to: &Ty, a: &Loc) -> R<Loc> {
+        let int = |t: &Ty| matches!(t, Ty::I32 | Ty::U32 | Ty::U8);
+        if int(from) && int(to) || matches!((from, to), (Ty::Ptr(..), Ty::Ptr(..))) {
+            return Ok(a.clone());
+        }
+        if let Loc::Imm(b, _) = a {
+            let v = match (from, to) {
+                (Ty::I32, Ty::F32) => Some((*b as i32 as f32).to_bits()),
+                (Ty::U32 | Ty::U8, Ty::F32) => Some((*b as f32).to_bits()),
+                (Ty::F32, Ty::U32) => Some(f32::from_bits(*b) as u32),
+                (Ty::F32, Ty::I32) => Some(f32::from_bits(*b) as i32 as u32),
+                _ => None,
+            };
+            if let Some(v) = v {
+                return Ok(Loc::Imm(v, *to == Ty::F32));
+            }
+        }
+        let name = match (from, to) {
+            (Ty::I32, Ty::F32) => "v_cvt_f32_i32",
+            (Ty::U32 | Ty::U8, Ty::F32) => "v_cvt_f32_u32",
+            (Ty::F32, Ty::U32) => "v_cvt_u32_f32",
+            (Ty::F32, Ty::I32) => "v_cvt_i32_f32",
+            _ => return Err(format!("conversion {from} -> {to} is not supported")),
+        };
+        let s = self.mo(a)?;
+        let d = self.vreg();
+        self.mi.push(MI::Vop1(name, MO::R(d), s));
+        Ok(Loc::V(d))
+    }
+
+    // ---------------------------------------------------------------- control flow
+
+    fn nodes(&mut self, nodes: &[Node]) -> R<()> {
+        for n in nodes {
+            self.node(n)?;
+        }
+        Ok(())
+    }
+
+    /// EXEC = saved minus every lane that has left the current region (returned, broke or
+    /// continued); skips to the enclosing region's exit when no lane is left.
+    fn restore_exec(&mut self, saved: MO) {
+        match self.ret {
+            Some(r) => self.mi.push(MI::Sop2("s_andn2_b32", EXEC, saved, MO::R(r))),
+            None => self.mi.push(MI::Sop1("s_mov_b32", EXEC, saved)),
+        }
+        if let Some(l) = self.loops.last() {
+            let (b, c) = (l.brk, l.cont);
+            self.mi.push(MI::Sop2("s_andn2_b32", EXEC, EXEC, MO::R(b)));
+            self.mi.push(MI::Sop2("s_andn2_b32", EXEC, EXEC, MO::R(c)));
+        }
+        let exit = self.regions.last().unwrap().exit;
+        self.mi.push(MI::Branch("s_cbranch_execz", exit));
+    }
+
+    /// Takes the active lanes out of EXEC into `mask` and jumps to the region's exit.
+    fn leave(&mut self, mask: VR) {
+        self.mi.push(MI::Sop2("s_or_b32", MO::R(mask), MO::R(mask), EXEC));
+        self.mi.push(MI::Sop1("s_mov_b32", EXEC, MO::P(I(0))));
+        let exit = self.regions.last().unwrap().exit;
+        self.mi.push(MI::Branch("s_branch", exit));
+    }
+
+    fn node(&mut self, n: &Node) -> R<()> {
+        match n {
+            Node::Def(v, op) => self.def(*v, op)?,
+            Node::Store { ptr, val } => {
+                let elem = self.f.ty(*ptr).pointee().cloned().unwrap();
+                let name = match elem {
+                    Ty::U8 => "global_store_byte",
+                    Ty::I32 | Ty::U32 | Ty::F32 => "global_store_dword",
+                    t => return Err(format!("stores of {t} are not supported yet")),
+                };
+                let lv = self.get(*val);
+                let data = self.in_vgpr(&lv)?;
+                let (base, vaddr, imm) = self.address(*ptr)?;
+                self.mi.push(MI::Gstore(name, vaddr, data, base, imm));
+            }
+            Node::WriteVar(var, v) => {
+                let r = self.var_reg(*var);
+                let l = self.get(*v);
+                if self.vrs[r.0 as usize].0 == Cls::S {
+                    // Lane-mask variable: replace only the active lanes' bits.
+                    let m = self.mask(&l)?;
+                    let (t1, t2) = (self.sreg(), self.sreg());
+                    self.mi.push(MI::Sop2("s_andn2_b32", MO::R(t1), MO::R(r), EXEC));
+                    self.mi.push(MI::Sop2("s_and_b32", MO::R(t2), m, EXEC));
+                    self.mi.push(MI::Sop2("s_or_b32", MO::R(r), MO::R(t1), MO::R(t2)));
+                } else {
+                    let s = self.mo(&l)?;
+                    self.mi.push(MI::Vop1("v_mov_b32", MO::R(r), s));
+                }
+            }
+            Node::If { cond, then, els } => {
+                let c = self.get(*cond);
+                if let Loc::Imm(b, _) = c {
+                    return self.nodes(if b != 0 { then } else { els });
+                }
+                let m = self.mask(&c)?;
+                let saved = self.sreg();
+                let (l_else, l_end) = (self.label(), self.label());
+                self.mi.push(MI::Sop1("s_and_saveexec_b32", MO::R(saved), m));
+                self.mi.push(MI::Branch("s_cbranch_execz", l_else));
+                self.regions.push(Region { exit: l_else });
+                self.nodes(then)?;
+                self.regions.pop();
+                self.mi.push(MI::Bind(l_else));
+                if !els.is_empty() {
+                    self.mi.push(MI::Sop2("s_andn2_b32", EXEC, MO::R(saved), m));
+                    self.mi.push(MI::Branch("s_cbranch_execz", l_end));
+                    self.regions.push(Region { exit: l_end });
+                    self.nodes(els)?;
+                    self.regions.pop();
+                }
+                self.mi.push(MI::Bind(l_end));
+                self.restore_exec(MO::R(saved));
+            }
+            Node::Loop { body, latch } => {
+                let saved = self.sreg();
+                let brk = self.sreg();
+                let cont = self.sreg();
+                let (head, l_latch, exit) = (self.label(), self.label(), self.label());
+                self.mi.push(MI::Sop1("s_mov_b32", MO::R(saved), EXEC));
+                self.mi.push(MI::Sop1("s_mov_b32", MO::R(brk), MO::P(I(0))));
+                self.mi.push(MI::LoopBegin);
+                self.mi.push(MI::Bind(head));
+                self.mi.push(MI::Sop1("s_mov_b32", MO::R(cont), MO::P(I(0))));
+                self.loops.push(LoopCx { brk, cont });
+                self.regions.push(Region { exit: l_latch });
+                self.nodes(body)?;
+                self.regions.pop();
+                self.mi.push(MI::Bind(l_latch));
+                self.loops.pop();
+                // Lanes that continued come back; lanes that broke or returned stay off.
+                self.mi.push(MI::Sop2("s_andn2_b32", EXEC, MO::R(saved), MO::R(brk)));
+                if let Some(r) = self.ret {
+                    self.mi.push(MI::Sop2("s_andn2_b32", EXEC, EXEC, MO::R(r)));
+                }
+                self.mi.push(MI::Branch("s_cbranch_execz", exit));
+                self.regions.push(Region { exit });
+                self.nodes(latch)?;
+                self.regions.pop();
+                self.mi.push(MI::Branch("s_branch", head));
+                self.mi.push(MI::Bind(exit));
+                self.mi.push(MI::LoopEnd);
+                self.restore_exec(MO::R(saved));
+            }
+            Node::Break => {
+                let b = self.loops.last().ok_or("`break` outside a loop")?.brk;
+                self.leave(b);
+            }
+            Node::Continue => {
+                let c = self.loops.last().ok_or("`continue` outside a loop")?.cont;
+                self.leave(c);
+            }
+            Node::Return => {
+                let r = self.ret.unwrap();
+                self.leave(r);
+            }
+            Node::Barrier => return Err("block_barrier is not supported by the AMD backend yet".into()),
+        }
+        Ok(())
+    }
+}
+
+fn leak(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}
+
+fn fold_int(k: Bin, x: u32, y: u32, signed: bool) -> Option<u32> {
+    Some(match k {
+        Bin::Add => x.wrapping_add(y),
+        Bin::Sub => x.wrapping_sub(y),
+        Bin::Mul => x.wrapping_mul(y),
+        Bin::Shl => x.wrapping_shl(y),
+        Bin::Shr if signed => ((x as i32).wrapping_shr(y)) as u32,
+        Bin::Shr => x.wrapping_shr(y),
+        Bin::And => x & y,
+        Bin::Or => x | y,
+        Bin::Xor => x ^ y,
+        Bin::Min if signed => (x as i32).min(y as i32) as u32,
+        Bin::Min => x.min(y),
+        Bin::Max if signed => (x as i32).max(y as i32) as u32,
+        Bin::Max => x.max(y),
+        Bin::Div | Bin::Rem => return None,
+    })
+}
+
+// ---------------------------------------------------------------- wait counts
+
+/// Inserts `s_waitcnt` before the first instruction that reads or overwrites the result of an
+/// outstanding scalar (lgkm) or vector (vm) memory load, and before every branch and label.
+fn insert_waits(mi: Vec<MI>) -> Vec<MI> {
+    let mut out = Vec::with_capacity(mi.len() + 16);
+    let (mut lgkm, mut vm): (HashSet<VR>, HashSet<VR>) = (HashSet::new(), HashSet::new());
+    for m in mi {
+        let flush_all = matches!(m, MI::Branch(..) | MI::Bind(_) | MI::LoopBegin | MI::LoopEnd);
+        let (defs, uses) = m.regs();
+        let touches = |set: &HashSet<VR>| defs.iter().chain(uses.iter()).any(|r| set.contains(r));
+        let (w_vm, w_lgkm) = if flush_all { (!vm.is_empty(), !lgkm.is_empty()) } else { (touches(&vm), touches(&lgkm)) };
+        if w_vm || w_lgkm {
+            out.push(MI::Wait { vm: w_vm, lgkm: w_lgkm });
+            if w_vm {
+                vm.clear();
+            }
+            if w_lgkm {
+                lgkm.clear();
+            }
+        }
+        match &m {
+            MI::Smem(_, d, _) => {
+                lgkm.insert(*d);
+            }
+            MI::Gload(_, MO::R(d), ..) => {
+                vm.insert(*d);
+            }
+            _ => {}
+        }
+        out.push(m);
+    }
+    out
+}
+
+// ---------------------------------------------------------------- register allocation
+
+const VGPR_LIMIT: u32 = 256;
+const SGPR_LIMIT: u32 = 104;
+
+/// Linear scan over live intervals in program order; intervals that reach into a loop from
+/// before it are kept alive to the loop's end (they are read again on the next iteration).
+fn allocate(mi: &[MI], vrs: &[(Cls, u8)]) -> R<(Vec<u32>, u32, u32)> {
+    let n = vrs.len();
+    let (mut start, mut end) = (vec![usize::MAX; n], vec![0usize; n]);
+    let mut loops = vec![];
+    let mut open = vec![];
+    for (i, m) in mi.iter().enumerate() {
+        match m {
+            MI::LoopBegin => open.push(i),
+            MI::LoopEnd => loops.push((open.pop().unwrap(), i)),
+            _ => {}
+        }
+        let (d, u) = m.regs();
+        for r in d.into_iter().chain(u) {
+            let k = r.0 as usize;
+            start[k] = start[k].min(i);
+            end[k] = end[k].max(i);
+        }
+    }
+    loop {
+        let mut changed = false;
+        for &(b, e) in &loops {
+            for k in 0..n {
+                if start[k] < b && end[k] > b && end[k] < e {
+                    end[k] = e;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut order: Vec<usize> = (0..n).filter(|k| start[*k] != usize::MAX).collect();
+    order.sort_by_key(|k| start[*k]);
+    let mut busy_v = vec![None::<usize>; VGPR_LIMIT as usize];
+    let mut busy_s = vec![None::<usize>; SGPR_LIMIT as usize];
+    let mut assign = vec![u32::MAX; n];
+    let (mut max_v, mut max_s) = (FIRST_FREE_VGPR, FIRST_FREE_SGPR);
+    for k in order {
+        let (cls, size) = vrs[k];
+        let (busy, first, align) = match cls {
+            Cls::V => (&mut busy_v, FIRST_FREE_VGPR, 1),
+            Cls::S => (&mut busy_s, FIRST_FREE_SGPR, if size == 2 { 2 } else { 1 }),
+        };
+        let mut r = first.next_multiple_of(align);
+        let found = loop {
+            if r + size as u32 > busy.len() as u32 {
+                break None;
+            }
+            let free = (r..r + size as u32).all(|x| busy[x as usize].is_none_or(|e| e < start[k]));
+            if free {
+                break Some(r);
+            }
+            r += align;
+        };
+        let r = found.ok_or_else(|| format!("out of {} registers (no spilling yet)", if cls == Cls::V { "vector" } else { "scalar" }))?;
+        for x in r..r + size as u32 {
+            busy[x as usize] = Some(end[k]);
+        }
+        assign[k] = r;
+        match cls {
+            Cls::V => max_v = max_v.max(r + size as u32),
+            Cls::S => max_s = max_s.max(r + size as u32),
+        }
+    }
+    Ok((assign, max_v, max_s))
+}
+
+// ---------------------------------------------------------------- emission
+
+/// Physical registers for virtual ones; each instruction slot's class follows the register's.
+struct Phys<'a> {
+    assign: &'a [u32],
+    vrs: &'a [(Cls, u8)],
+}
+
+impl Phys<'_> {
+    fn op(&self, m: &MO) -> Opnd {
+        match m {
+            MO::P(o) => *o,
+            MO::R(r) => {
+                let n = self.assign[r.0 as usize];
+                if self.vrs[r.0 as usize].0 == Cls::V { V(n) } else { S(n) }
+            }
+        }
+    }
+    fn vnum(&self, m: &MO) -> u32 {
+        match self.op(m) {
+            V(n) => n,
+            o => panic!("expected a VGPR, got {o:?}"),
+        }
+    }
+    fn sdefs(&self, m: &MI) -> Vec<u32> {
+        let reg = |d: &MO| match self.op(d) {
+            S(n) => vec![n],
+            _ => vec![],
+        };
+        match m {
+            MI::Sop2(_, d, ..) | MI::Sop1(_, d, _) => reg(d),
+            MI::Smem(n, d, _) => {
+                let w = if n.ends_with("x2") { 2 } else { 1 };
+                (0..w).map(|i| self.assign[d.0 as usize] + i).collect()
+            }
+            _ => vec![],
+        }
+    }
+}
+
+fn emit(mi: &[MI], assign: &[u32], vrs: &[(Cls, u8)], labels: u32) -> R<Vec<u32>> {
+    let p = Phys { assign, vrs };
+    let mut a = Asm::new();
+    let ls: Vec<Label> = (0..=labels).map(|_| a.new_label()).collect();
+    let lab = |l: &Label| ls[l.0 as usize];
+    // VMEM instructions read SGPR address bases; a later SALU/SMEM write to one of them needs
+    // a VALU in between on GFX10 (LLVM's VMEMtoScalarWriteHazard).
+    let mut vmem_sgprs: HashSet<u32> = HashSet::new();
+    for m in mi {
+        if p.sdefs(m).iter().any(|r| vmem_sgprs.contains(r)) {
+            a.vop1("v_nop", V(0), I(0));
+            *a.words.last_mut().unwrap() = 0x7E00_0000; // v_nop has no operands
+            vmem_sgprs.clear();
+        }
+        match m {
+            MI::Sop2(n, d, x, y) => a.sop2(n, p.op(d), p.op(x), p.op(y)),
+            MI::Sop1(n, d, x) => a.sop1(n, p.op(d), p.op(x)),
+            MI::Smem(n, d, off) => a.smem(n, assign[d.0 as usize], 0, *off),
+            MI::Vop1(n, d, x) => a.vop1(n, p.op(d), p.op(x)),
+            MI::Vop2(n, d, x, y) => a.vop2(n, p.op(d), p.op(x), p.op(y)),
+            MI::Vop3(n, d, s, neg) => {
+                let srcs: Vec<Opnd> = s.iter().map(|x| p.op(x)).collect();
+                a.vop3(n, p.op(d), &srcs, *neg)
+            }
+            MI::Vop3b(n, d, sd, s) => {
+                let srcs: Vec<Opnd> = s.iter().map(|x| p.op(x)).collect();
+                a.vop3b(n, p.op(d), p.op(sd), &srcs)
+            }
+            MI::Gload(n, d, va, base, off) => {
+                let b = assign[base.0 as usize];
+                vmem_sgprs.extend([b, b + 1]);
+                a.global(n, p.vnum(d), p.vnum(va), 0, Some(b), *off)
+            }
+            MI::Gstore(n, va, dat, base, off) => {
+                let b = assign[base.0 as usize];
+                vmem_sgprs.extend([b, b + 1]);
+                a.global(n, 0, p.vnum(va), p.vnum(dat), Some(b), *off)
+            }
+            MI::Branch(n, l) => a.branch(n, lab(l)),
+            MI::Bind(l) => a.bind(lab(l)),
+            MI::LoopBegin | MI::LoopEnd => {}
+            MI::Wait { vm, lgkm } => a.waitcnt(if *vm { Some(0) } else { None }, if *lgkm { Some(0) } else { None }),
+            MI::End => a.endpgm(),
+        }
+        if matches!(m, MI::Vop1(..) | MI::Vop2(..) | MI::Vop3(..) | MI::Vop3b(..)) {
+            vmem_sgprs.clear();
+        }
+    }
+    Ok(a.finish())
+}

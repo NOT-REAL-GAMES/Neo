@@ -4,8 +4,11 @@
 //! RDNA 2 / RDNA 4 lowering -> raw PM4 dispatch on the device ([`hw`]).
 
 pub mod asm;
+pub mod image_run;
+pub mod isel;
 pub mod kernel;
 pub mod llvm;
+pub mod oracle;
 
 /// GFX10 opcode numbers, generated from LLVM 21 by tools/gen_ops.py.
 pub(crate) mod ops;

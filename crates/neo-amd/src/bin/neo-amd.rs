@@ -1,0 +1,61 @@
+//! `neo-amd` command line: compile neo kernels to native AMD code and run them on the iGPU.
+//!
+//!   neo-amd asm   <file.neo> [kernel]                 print the GFX10-form code (LLVM syntax)
+//!   neo-amd image <file.neo> <out.png> [W H] [time]   run an image kernel (pixels, width,
+//!                                                      height[, time, frame]) and save a PNG
+use neo_amd::image_run::{compile_file, run_image};
+
+fn main() {
+    if let Err(e) = real_main() {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn real_main() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("asm") => {
+            let path = args.get(2).ok_or("missing file")?;
+            let k = compile_file(path, args.get(3).map(String::as_str).unwrap_or("image"))?;
+            println!("; {}: {} dwords, {} VGPRs, {} SGPRs", k.name, k.code.len(), k.vgprs, k.sgprs);
+            for l in neo_amd::llvm::disassemble(&k.code, "gfx1036")? {
+                println!("  {l}");
+            }
+            Ok(())
+        }
+        Some("image") => {
+            let path = args.get(2).ok_or("missing file")?;
+            let out = args.get(3).ok_or("missing output path")?;
+            let w: u32 = args.get(4).map(|s| s.parse().unwrap()).unwrap_or(512);
+            let h: u32 = args.get(5).map(|s| s.parse().unwrap()).unwrap_or(512);
+            let time: f32 = args.get(6).map(|s| s.parse().unwrap()).unwrap_or(0.0);
+            let k = compile_file(path, "image")?;
+            let (rgba, t) = run_image(&k, w, h, time, 0)?;
+            image::RgbaImage::from_raw(w, h, rgba).unwrap().save(out).map_err(|e| e.to_string())?;
+            println!("{} on the iGPU: {w}x{h} in {t:?} -> {out}", k.name);
+            Ok(())
+        }
+        Some("check") => {
+            // neo-amd's code vs LLVM 21's for the same IR, same iGPU, same dispatch.
+            let path = args.get(2).ok_or("missing file")?;
+            let w: u32 = args.get(3).map(|s| s.parse().unwrap()).unwrap_or(512);
+            let h: u32 = args.get(4).map(|s| s.parse().unwrap()).unwrap_or(512);
+            let time: f32 = args.get(5).map(|s| s.parse().unwrap()).unwrap_or(0.0);
+            let f = neo_amd::image_run::lower_file(path, "image")?;
+            let k = neo_amd::isel::compile(&f)?;
+            let lk = neo_amd::oracle::compile(&f, "gfx1036", std::path::Path::new("target/oracle"))?;
+            let (a, ta) = run_image(&k, w, h, time, 0)?;
+            let (b, tb) = neo_amd::image_run::run_image_llvm(&lk, w, h, time, 0)?;
+            let differ = a.chunks(4).zip(b.chunks(4)).filter(|(x, y)| x != y).count();
+            println!("neo-amd: {} dwords, {ta:?}; LLVM 21: {} dwords, {tb:?}", k.code.len(), lk.kernel.code.len());
+            println!("{} of {} pixels identical, {differ} differ", w * h - differ as u32, w * h);
+            if let Some(out) = args.get(6) {
+                image::RgbaImage::from_raw(w, h, a).unwrap().save(format!("{out}.neo-amd.png")).map_err(|e| e.to_string())?;
+                image::RgbaImage::from_raw(w, h, b).unwrap().save(format!("{out}.llvm.png")).map_err(|e| e.to_string())?;
+            }
+            if differ == 0 { Ok(()) } else { Err("outputs differ".into()) }
+        }
+        _ => Err("usage: neo-amd asm <file.neo> [kernel] | neo-amd image <file.neo> <out.png> [W H] [time]".into()),
+    }
+}

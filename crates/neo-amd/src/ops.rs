@@ -23,6 +23,8 @@ pub static SOP2: &[(&str, u32)] = &[
     ("s_mul_i32", 0x26),
     ("s_mul_hi_u32", 0x35),
     ("s_bfe_u32", 0x27),
+    ("s_xnor_b32", 0x1c),
+    ("s_nand_b32", 0x18),
 ];
 
 pub static SOPK: &[(&str, u32)] = &[
@@ -128,6 +130,7 @@ pub static VOP1: &[(&str, u32)] = &[
     ("v_bfrev_b32", 0x38),
     ("v_cvt_f32_ubyte0", 0x11),
     ("v_readfirstlane_b32", 0x2),
+    ("v_nop", 0x0),
 ];
 
 pub static VOPC: &[(&str, u32)] = &[
