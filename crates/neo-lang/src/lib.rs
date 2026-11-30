@@ -1,3 +1,5 @@
+pub mod body;
+
 use std::fmt;
 
 use thiserror::Error;
