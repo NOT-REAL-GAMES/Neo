@@ -820,6 +820,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "neo-amd"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "neo-lang",
+]
+
+[[package]]
 name = "neo-app"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,10 @@
+[package]
+name = "neo-amd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Neo backend that emits native AMD RDNA machine code and dispatches it through amdgpu (Linux)"
+
+[dependencies]
+neo-lang.workspace = true
+image.workspace = true
