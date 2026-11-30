@@ -36,6 +36,23 @@ fn real_main() -> Result<(), String> {
             println!("{} on the iGPU: {w}x{h} in {t:?} -> {out}", k.name);
             Ok(())
         }
+        Some("frames") => {
+            // An animation: `count` frames of an image kernel, time advancing by `dt`.
+            let path = args.get(2).ok_or("missing file")?;
+            let dir = args.get(3).ok_or("missing output directory")?;
+            let num = |i: usize, d: f32| args.get(i).map(|s| s.parse::<f32>().unwrap()).unwrap_or(d);
+            let (w, h, count, dt) = (num(4, 320.0) as u32, num(5, 200.0) as u32, num(6, 48.0) as u32, num(7, 0.1));
+            let k = compile_file(path, "image")?;
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            let mut total = std::time::Duration::ZERO;
+            for i in 0..count {
+                let (rgba, t) = run_image(&k, w, h, i as f32 * dt, i)?;
+                total += t;
+                image::RgbaImage::from_raw(w, h, rgba).unwrap().save(format!("{dir}/{i:04}.png")).map_err(|e| e.to_string())?;
+            }
+            println!("{count} frames of {w}x{h} in {total:?} (incl. submit) -> {dir}");
+            Ok(())
+        }
         Some("check") => {
             // neo-amd's code vs LLVM 21's for the same IR, same iGPU, same dispatch.
             let path = args.get(2).ok_or("missing file")?;

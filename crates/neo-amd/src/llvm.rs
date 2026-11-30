@@ -14,13 +14,23 @@ pub fn disassemble(words: &[u32], mcpu: &str) -> Result<Vec<String>, String> {
         }
     }
     let mut child = Command::new(LLVM_MC)
-        .args(["--disassemble", "-arch=amdgcn", &format!("-mcpu={mcpu}"), "-mattr=+wavefrontsize32"])
+        .args([
+            "--disassemble",
+            "-arch=amdgcn",
+            &format!("-mcpu={mcpu}"),
+            "-mattr=+wavefrontsize32",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("{LLVM_MC}: {e}"))?;
-    child.stdin.take().unwrap().write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(text.as_bytes())
+        .map_err(|e| e.to_string())?;
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     if stderr.contains("invalid instruction encoding") {

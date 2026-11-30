@@ -79,7 +79,10 @@ impl Gen<'_> {
                     self.line(format!("{t} = trunc i32 {x} to i8"));
                     self.line(format!("store i8 {t}, ptr addrspace(1) {p}, align 1"));
                 } else {
-                    self.line(format!("store {} {x}, ptr addrspace(1) {p}, align 4", lty(&elem)));
+                    self.line(format!(
+                        "store {} {x}, ptr addrspace(1) {p}, align 4",
+                        lty(&elem)
+                    ));
                 }
             }
             Node::WriteVar(var, v) => {
@@ -156,7 +159,11 @@ impl Gen<'_> {
                 let ax = ["x", "y", "z"][*axis as usize];
                 match b {
                     Builtin::ThreadId | Builtin::BlockId => {
-                        let f = if *b == Builtin::ThreadId { "workitem" } else { "workgroup" };
+                        let f = if *b == Builtin::ThreadId {
+                            "workitem"
+                        } else {
+                            "workgroup"
+                        };
                         self.intrinsic(&format!("declare i32 @llvm.amdgcn.{f}.id.{ax}()"));
                         self.line(format!("{name} = call i32 @llvm.amdgcn.{f}.id.{ax}()"));
                     }
@@ -265,7 +272,9 @@ impl Gen<'_> {
                 let (p, o) = (self.n(*p), self.n(*off));
                 let z = self.t();
                 self.line(format!("{z} = zext i32 {o} to i64"));
-                self.line(format!("{name} = getelementptr i8, ptr addrspace(1) {p}, i64 {z}"));
+                self.line(format!(
+                    "{name} = getelementptr i8, ptr addrspace(1) {p}, i64 {z}"
+                ));
             }
             Op::Load(p) => {
                 let elem = self.f.ty(*p).pointee().unwrap().clone();
@@ -279,7 +288,10 @@ impl Gen<'_> {
                 }
             }
             Op::ReadVar(var) => {
-                self.line(format!("{name} = load {lt}, ptr addrspace(5) %var{}", var.0));
+                self.line(format!(
+                    "{name} = load {lt}, ptr addrspace(5) %var{}",
+                    var.0
+                ));
             }
             Op::Math(m, a) => {
                 let x = self.n(*a);
@@ -311,17 +323,47 @@ impl Gen<'_> {
 /// LLVM IR for `f`. Parameters come first (CUDA packing), then block_dim.xyz and grid_dim.xyz
 /// as i32, which LLVM places at the same 4-aligned offset neo-amd uses.
 pub fn llvm_ir(f: &Func) -> String {
-    let mut g = Gen { f, out: String::new(), names: HashMap::new(), tmp: 0, block: 0, loops: vec![], decls: Default::default() };
+    let mut g = Gen {
+        f,
+        out: String::new(),
+        names: HashMap::new(),
+        tmp: 0,
+        block: 0,
+        loops: vec![],
+        decls: Default::default(),
+    };
     let mut sig: Vec<String> = f
         .params
         .iter()
         .enumerate()
-        .map(|(i, p)| format!("{} {}%p{i}", if p.ty == Ty::Bool { "i8" } else { lty(&p.ty) }, if matches!(p.ty, Ty::Ptr(..)) { "noalias " } else { "" }))
+        .map(|(i, p)| {
+            format!(
+                "{} {}%p{i}",
+                if p.ty == Ty::Bool { "i8" } else { lty(&p.ty) },
+                if matches!(p.ty, Ty::Ptr(..)) {
+                    "noalias "
+                } else {
+                    ""
+                }
+            )
+        })
         .collect();
-    for n in ["block_dim_x", "block_dim_y", "block_dim_z", "grid_dim_x", "grid_dim_y", "grid_dim_z"] {
+    for n in [
+        "block_dim_x",
+        "block_dim_y",
+        "block_dim_z",
+        "grid_dim_x",
+        "grid_dim_y",
+        "grid_dim_z",
+    ] {
         sig.push(format!("i32 %{n}"));
     }
-    let _ = writeln!(g.out, "define amdgpu_kernel void @{}({}) #0 {{", f.name, sig.join(", "));
+    let _ = writeln!(
+        g.out,
+        "define amdgpu_kernel void @{}({}) #0 {{",
+        f.name,
+        sig.join(", ")
+    );
     g.label("entry");
     for (i, (_, t)) in f.vars.iter().enumerate() {
         g.line(format!("%var{i} = alloca {}, addrspace(5)", lty(t)));
@@ -359,17 +401,44 @@ pub fn compile(f: &Func, mcpu: &str, dir: &std::path::Path) -> Result<LlvmKernel
     std::fs::write(&ll, llvm_ir(f)).map_err(|e| e.to_string())?;
     let run = |cmd: &mut Command| -> Result<(), String> {
         let o = cmd.output().map_err(|e| e.to_string())?;
-        if o.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&o.stderr).into_owned()) }
+        if o.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&o.stderr).into_owned())
+        }
     };
     let triple = "-mtriple=amdgcn-amd-amdhsa";
     let cpu = format!("-mcpu={mcpu}");
-    run(Command::new("/usr/bin/opt-21").args(["-O3", "-S", triple, &cpu, "-mattr=+wavefrontsize32"]).arg(&ll).arg("-o").arg(&opt))?;
-    run(Command::new("/usr/bin/llc-21").args(["-O3", triple, &cpu, "-mattr=+wavefrontsize32", "-filetype=obj"]).arg(&opt).arg("-o").arg(&obj))?;
-    let asm_out = Command::new("/usr/bin/llc-21").args(["-O3", triple, &cpu, "-mattr=+wavefrontsize32"]).arg(&opt).arg("-o").arg("-").output().map_err(|e| e.to_string())?;
+    run(Command::new("/usr/bin/opt-21")
+        .args(["-O3", "-S", triple, &cpu, "-mattr=+wavefrontsize32"])
+        .arg(&ll)
+        .arg("-o")
+        .arg(&opt))?;
+    run(Command::new("/usr/bin/llc-21")
+        .args([
+            "-O3",
+            triple,
+            &cpu,
+            "-mattr=+wavefrontsize32",
+            "-filetype=obj",
+        ])
+        .arg(&opt)
+        .arg("-o")
+        .arg(&obj))?;
+    let asm_out = Command::new("/usr/bin/llc-21")
+        .args(["-O3", triple, &cpu, "-mattr=+wavefrontsize32"])
+        .arg(&opt)
+        .arg("-o")
+        .arg("-")
+        .output()
+        .map_err(|e| e.to_string())?;
     let asm = String::from_utf8_lossy(&asm_out.stdout).into_owned();
     let section = |name: &str| -> Result<Vec<u8>, String> {
         let out = dir.join(format!("{}{}.bin", f.name, name));
-        run(Command::new("/usr/bin/llvm-objcopy-21").args(["-O", "binary", &format!("--only-section={name}")]).arg(&obj).arg(&out))?;
+        run(Command::new("/usr/bin/llvm-objcopy-21")
+            .args(["-O", "binary", &format!("--only-section={name}")])
+            .arg(&obj)
+            .arg(&out))?;
         std::fs::read(&out).map_err(|e| e.to_string())
     };
     let text = section(".text")?;
@@ -383,7 +452,9 @@ pub fn compile(f: &Func, mcpu: &str, dir: &std::path::Path) -> Result<LlvmKernel
     // Bits: 0 private segment buffer (4), 1 dispatch ptr, 2 queue ptr, 3 kernarg ptr, 4 dispatch
     // id, 5 flat scratch init.
     if props & 0b110110 != 0 {
-        return Err(format!("LLVM kernel wants user SGPRs this runner does not provide (properties {props:#x})"));
+        return Err(format!(
+            "LLVM kernel wants user SGPRs this runner does not provide (properties {props:#x})"
+        ));
     }
     if props & 0b1000 == 0 {
         return Err("LLVM kernel does not take a kernarg pointer".into());
@@ -392,7 +463,24 @@ pub fn compile(f: &Func, mcpu: &str, dir: &std::path::Path) -> Result<LlvmKernel
         return Err("LLVM kernel needs scratch memory".into());
     }
     let user_prefix = if props & 1 != 0 { 4 } else { 0 };
-    let code: Vec<u32> = text.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], *c.get(2).unwrap_or(&0), *c.get(3).unwrap_or(&0)])).collect();
-    let kernel = Kernel { name: f.name.clone(), code, vgprs: 0, sgprs: 0, lds_bytes: u32_at(0), params_bytes: f.params_bytes, params: f.params.clone() };
-    Ok(LlvmKernel { kernel, rsrc1, rsrc2, user_prefix, asm })
+    let code: Vec<u32> = text
+        .chunks(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], *c.get(2).unwrap_or(&0), *c.get(3).unwrap_or(&0)]))
+        .collect();
+    let kernel = Kernel {
+        name: f.name.clone(),
+        code,
+        vgprs: 0,
+        sgprs: 0,
+        lds_bytes: u32_at(0),
+        params_bytes: f.params_bytes,
+        params: f.params.clone(),
+    };
+    Ok(LlvmKernel {
+        kernel,
+        rsrc1,
+        rsrc2,
+        user_prefix,
+        asm,
+    })
 }

@@ -63,7 +63,14 @@ impl Gpu {
 
     /// Runs `k` over `groups` workgroups of `block` threads. `params` are the packed parameter
     /// bytes (pointers as u64 GPU addresses); `bos` every buffer the kernel touches.
-    pub fn launch(&self, k: &Kernel, params: &[u8], groups: [u32; 3], block: [u32; 3], bos: &[&Buffer]) -> Result<Duration, String> {
+    pub fn launch(
+        &self,
+        k: &Kernel,
+        params: &[u8],
+        groups: [u32; 3],
+        block: [u32; 3],
+        bos: &[&Buffer],
+    ) -> Result<Duration, String> {
         let lds_blocks = k.lds_bytes.div_ceil(512);
         let rsrc2 = pm4::rsrc2(USER_SGPRS, [true, true, true], 2) | (lds_blocks << 15);
         self.launch_raw(k, params, groups, block, rsrc1(k.vgprs), rsrc2, 0, bos)
@@ -72,8 +79,22 @@ impl Gpu {
     /// `launch` with explicit RSRC1/RSRC2 and `user_prefix` zero user-SGPR dwords before the
     /// kernarg pointer (for code from other compilers, e.g. the LLVM oracle).
     #[allow(clippy::too_many_arguments)]
-    pub fn launch_raw(&self, k: &Kernel, params: &[u8], groups: [u32; 3], block: [u32; 3], rsrc1: u32, rsrc2: u32, user_prefix: u32, bos: &[&Buffer]) -> Result<Duration, String> {
-        assert_eq!(params.len() as u32, k.params_bytes, "parameter bytes do not match the kernel signature");
+    pub fn launch_raw(
+        &self,
+        k: &Kernel,
+        params: &[u8],
+        groups: [u32; 3],
+        block: [u32; 3],
+        rsrc1: u32,
+        rsrc2: u32,
+        user_prefix: u32,
+        bos: &[&Buffer],
+    ) -> Result<Duration, String> {
+        assert_eq!(
+            params.len() as u32,
+            k.params_bytes,
+            "parameter bytes do not match the kernel signature"
+        );
         // The CP prefetches past s_endpgm; leave zeroed room after the code.
         let mut code = self.alloc((k.code.len() * 4 + 256) as u64)?;
         code.dwords()[..k.code.len()].copy_from_slice(&k.code);
@@ -86,7 +107,16 @@ impl Gpu {
         kernarg.write(0, &args);
         let mut user_data = vec![0u32; user_prefix as usize];
         user_data.extend([kernarg.va as u32, (kernarg.va >> 32) as u32]);
-        let d = pm4::Dispatch { code_va: code.va, rsrc1, rsrc2, rsrc3: 0, threads: block, groups, user_data, wave32: true };
+        let d = pm4::Dispatch {
+            code_va: code.va,
+            rsrc1,
+            rsrc2,
+            rsrc3: 0,
+            threads: block,
+            groups,
+            user_data,
+            wave32: true,
+        };
         let ctx = self.dev.context()?;
         let mut s = pm4::Stream::default();
         d.emit(&mut s);
@@ -99,7 +129,10 @@ impl Gpu {
         all.push(&ib);
         match ctx.submit_and_wait(&ib, s.dw.len(), &all, TIMEOUT)? {
             Wait::Done(t) => Ok(t),
-            Wait::TimedOut => Err(format!("timed out after {TIMEOUT:?}, reset flags {:#x}", ctx.reset_flags())),
+            Wait::TimedOut => Err(format!(
+                "timed out after {TIMEOUT:?}, reset flags {:#x}",
+                ctx.reset_flags()
+            )),
         }
     }
 }

@@ -219,4 +219,3 @@ pub static FLAT: &[(&str, u32)] = &[
     ("global_atomic_umax", 0x38),
     ("global_atomic_smax", 0x37),
 ];
-

@@ -84,18 +84,49 @@ pub struct StructField {
 #[derive(Debug, Clone, PartialEq)]
 pub enum StmtKind {
     /// `let name: ty = init;` or C-style `ty name = init;` / `ty name;`.
-    Let { name: String, ty: TypeExpr, init: Option<Expr> },
+    Let {
+        name: String,
+        ty: TypeExpr,
+        init: Option<Expr>,
+    },
     /// `shared ty name[len];`
-    Shared { name: String, ty: TypeExpr, len: u32 },
+    Shared {
+        name: String,
+        ty: TypeExpr,
+        len: u32,
+    },
     /// `ty name[len];`: a per-thread array (registers or scratch).
-    LocalArray { name: String, ty: TypeExpr, len: u32 },
-    Struct { name: String, fields: Vec<StructField> },
+    LocalArray {
+        name: String,
+        ty: TypeExpr,
+        len: u32,
+    },
+    Struct {
+        name: String,
+        fields: Vec<StructField>,
+    },
     /// `lhs = rhs` (op None) or `lhs op= rhs`.
-    Assign { lhs: Expr, op: Option<BinOp>, rhs: Expr },
+    Assign {
+        lhs: Expr,
+        op: Option<BinOp>,
+        rhs: Expr,
+    },
     Expr(Expr),
-    If { cond: Expr, then: Vec<Stmt>, els: Vec<Stmt> },
-    For { init: Option<Box<Stmt>>, cond: Option<Expr>, step: Option<Box<Stmt>>, body: Vec<Stmt> },
-    While { cond: Expr, body: Vec<Stmt> },
+    If {
+        cond: Expr,
+        then: Vec<Stmt>,
+        els: Vec<Stmt>,
+    },
+    For {
+        init: Option<Box<Stmt>>,
+        cond: Option<Expr>,
+        step: Option<Box<Stmt>>,
+        body: Vec<Stmt>,
+    },
+    While {
+        cond: Expr,
+        body: Vec<Stmt>,
+    },
     Break,
     Continue,
     /// `return;` in kernels; graphics stages may return a value.
@@ -121,16 +152,24 @@ enum Tok {
 }
 
 const PUNCT: [&str; 46] = [
-    "<<=", ">>=", "->", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "&=",
-    "|=", "^=", "(", ")", "{", "}", "[", "]", ",", ":", ";", "*", ".", "+", "-", "/", "<", ">", "=", "%", "!", "&", "|",
-    "@", "?", "^", "~",
+    "<<=", ">>=", "->", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "+=", "-=",
+    "*=", "/=", "%=", "&=", "|=", "^=", "(", ")", "{", "}", "[", "]", ",", ":", ";", "*", ".", "+",
+    "-", "/", "<", ">", "=", "%", "!", "&", "|", "@", "?", "^", "~",
 ];
 
 fn lex(src: &str, base: usize) -> Result<Vec<(Tok, Span)>, ParseError> {
     let b = src.as_bytes();
     let mut i = 0;
     let mut out = Vec::new();
-    let err = |msg: String, at: usize| ParseError { diagnostic: Diagnostic::new(msg, Span { start: base + at, end: base + at + 1 }) };
+    let err = |msg: String, at: usize| ParseError {
+        diagnostic: Diagnostic::new(
+            msg,
+            Span {
+                start: base + at,
+                end: base + at + 1,
+            },
+        ),
+    };
     while i < b.len() {
         let c = b[i];
         if c.is_ascii_whitespace() {
@@ -156,7 +195,13 @@ fn lex(src: &str, base: usize) -> Result<Vec<(Tok, Span)>, ParseError> {
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                 i += 1;
             }
-            out.push((Tok::Ident(src[start..i].to_string()), Span { start: base + start, end: base + i }));
+            out.push((
+                Tok::Ident(src[start..i].to_string()),
+                Span {
+                    start: base + start,
+                    end: base + i,
+                },
+            ));
             continue;
         }
         if c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
@@ -166,12 +211,19 @@ fn lex(src: &str, base: usize) -> Result<Vec<(Tok, Span)>, ParseError> {
                 while i < b.len() && b[i].is_ascii_hexdigit() {
                     i += 1;
                 }
-                let v = u64::from_str_radix(&src[start + 2..i], 16).map_err(|e| err(e.to_string(), start))?;
+                let v = u64::from_str_radix(&src[start + 2..i], 16)
+                    .map_err(|e| err(e.to_string(), start))?;
                 let s = i;
                 while i < b.len() && matches!(b[i], b'u' | b'U' | b'l' | b'L') {
                     i += 1;
                 }
-                out.push((Tok::Int(v, src[s..i].to_lowercase()), Span { start: base + start, end: base + i }));
+                out.push((
+                    Tok::Int(v, src[s..i].to_lowercase()),
+                    Span {
+                        start: base + start,
+                        end: base + i,
+                    },
+                ));
                 continue;
             }
             let mut float = false;
@@ -191,18 +243,34 @@ fn lex(src: &str, base: usize) -> Result<Vec<(Tok, Span)>, ParseError> {
             }
             let text = &src[start..i];
             if float || (i < b.len() && matches!(b[i], b'f' | b'F')) {
-                let v: f64 = text.parse().map_err(|_| err(format!("bad number `{text}`"), start))?;
+                let v: f64 = text
+                    .parse()
+                    .map_err(|_| err(format!("bad number `{text}`"), start))?;
                 if i < b.len() && matches!(b[i], b'f' | b'F') {
                     i += 1;
                 }
-                out.push((Tok::Float(v), Span { start: base + start, end: base + i }));
+                out.push((
+                    Tok::Float(v),
+                    Span {
+                        start: base + start,
+                        end: base + i,
+                    },
+                ));
             } else {
-                let v: u64 = text.parse().map_err(|_| err(format!("bad number `{text}`"), start))?;
+                let v: u64 = text
+                    .parse()
+                    .map_err(|_| err(format!("bad number `{text}`"), start))?;
                 let s = i;
                 while i < b.len() && matches!(b[i], b'u' | b'U' | b'l' | b'L') {
                     i += 1;
                 }
-                out.push((Tok::Int(v, src[s..i].to_lowercase()), Span { start: base + start, end: base + i }));
+                out.push((
+                    Tok::Int(v, src[s..i].to_lowercase()),
+                    Span {
+                        start: base + start,
+                        end: base + i,
+                    },
+                ));
             }
             continue;
         }
@@ -210,12 +278,29 @@ fn lex(src: &str, base: usize) -> Result<Vec<(Tok, Span)>, ParseError> {
         match PUNCT.iter().find(|p| rest.starts_with(**p)) {
             Some(p) => {
                 i += p.len();
-                out.push((Tok::Punct(p), Span { start: base + start, end: base + i }));
+                out.push((
+                    Tok::Punct(p),
+                    Span {
+                        start: base + start,
+                        end: base + i,
+                    },
+                ));
             }
-            None => return Err(err(format!("unexpected character `{}`", rest.chars().next().unwrap()), start)),
+            None => {
+                return Err(err(
+                    format!("unexpected character `{}`", rest.chars().next().unwrap()),
+                    start,
+                ));
+            }
         }
     }
-    out.push((Tok::Eof, Span { start: base + src.len(), end: base + src.len() }));
+    out.push((
+        Tok::Eof,
+        Span {
+            start: base + src.len(),
+            end: base + src.len(),
+        },
+    ));
     Ok(out)
 }
 
@@ -225,8 +310,32 @@ fn lex(src: &str, base: usize) -> Result<Vec<(Tok, Span)>, ParseError> {
 fn is_type_word(w: &str) -> bool {
     matches!(
         w,
-        "bool" | "i32" | "u32" | "u8" | "f32" | "vec2f" | "vec3f" | "vec4f" | "u8x4_unorm" | "int" | "unsigned" | "float"
-            | "char" | "long" | "short" | "signed" | "float2" | "float3" | "float4" | "uint2" | "uint3" | "uint4" | "int2" | "int3" | "int4" | "uint"
+        "bool"
+            | "i32"
+            | "u32"
+            | "u8"
+            | "f32"
+            | "vec2f"
+            | "vec3f"
+            | "vec4f"
+            | "u8x4_unorm"
+            | "int"
+            | "unsigned"
+            | "float"
+            | "char"
+            | "long"
+            | "short"
+            | "signed"
+            | "float2"
+            | "float3"
+            | "float4"
+            | "uint2"
+            | "uint3"
+            | "uint4"
+            | "int2"
+            | "int3"
+            | "int4"
+            | "uint"
     )
 }
 
@@ -274,10 +383,16 @@ impl<'a> P<'a> {
         }
     }
     fn err<T>(&self, msg: impl Into<String>) -> R<T> {
-        Err(ParseError { diagnostic: Diagnostic::new(msg, self.span()) })
+        Err(ParseError {
+            diagnostic: Diagnostic::new(msg, self.span()),
+        })
     }
     fn expect(&mut self, p: &str) -> R<()> {
-        if self.eat(p) { Ok(()) } else { self.err(format!("expected `{p}`, found {:?}", self.peek())) }
+        if self.eat(p) {
+            Ok(())
+        } else {
+            self.err(format!("expected `{p}`, found {:?}", self.peek()))
+        }
     }
     fn ident(&mut self) -> R<String> {
         match self.bump() {
@@ -319,7 +434,10 @@ impl<'a> P<'a> {
         while self.eat("*") {
             pointer_depth += 1;
         }
-        Ok(TypeExpr { base, pointer_depth })
+        Ok(TypeExpr {
+            base,
+            pointer_depth,
+        })
     }
 
     fn block(&mut self) -> R<Vec<Stmt>> {
@@ -336,13 +454,23 @@ impl<'a> P<'a> {
     }
 
     fn body_or_stmt(&mut self) -> R<Vec<Stmt>> {
-        if self.is("{") { self.block() } else { Ok(vec![self.stmt()?]) }
+        if self.is("{") {
+            self.block()
+        } else {
+            Ok(vec![self.stmt()?])
+        }
     }
 
     fn stmt(&mut self) -> R<Stmt> {
         let start = self.span().start;
         let kind = self.stmt_kind(true)?;
-        Ok(Stmt { kind, span: Span { start, end: self.prev_end() } })
+        Ok(Stmt {
+            kind,
+            span: Span {
+                start,
+                end: self.prev_end(),
+            },
+        })
     }
 
     /// `semi`: whether a trailing `;` belongs to this statement (false inside `for (...)`).
@@ -361,7 +489,11 @@ impl<'a> P<'a> {
                     let name = self.ident()?;
                     self.expect(":")?;
                     let ty = self.parse_type()?;
-                    let init = if self.eat("=") { Some(self.expr()?) } else { None };
+                    let init = if self.eat("=") {
+                        Some(self.expr()?)
+                    } else {
+                        None
+                    };
                     end(self)?;
                     return Ok(StmtKind::Let { name, ty, init });
                 }
@@ -386,7 +518,10 @@ impl<'a> P<'a> {
                     while !self.eat("}") {
                         let ty = self.parse_type()?;
                         loop {
-                            fields.push(StructField { ty: ty.clone(), name: self.ident()? });
+                            fields.push(StructField {
+                                ty: ty.clone(),
+                                name: self.ident()?,
+                            });
                             if !self.eat(",") {
                                 break;
                             }
@@ -414,14 +549,31 @@ impl<'a> P<'a> {
                 "for" => {
                     self.bump();
                     self.expect("(")?;
-                    let init = if self.is(";") { None } else { Some(Box::new(self.simple_stmt()?)) };
+                    let init = if self.is(";") {
+                        None
+                    } else {
+                        Some(Box::new(self.simple_stmt()?))
+                    };
                     self.expect(";")?;
-                    let cond = if self.is(";") { None } else { Some(self.expr()?) };
+                    let cond = if self.is(";") {
+                        None
+                    } else {
+                        Some(self.expr()?)
+                    };
                     self.expect(";")?;
-                    let step = if self.is(")") { None } else { Some(Box::new(self.simple_stmt()?)) };
+                    let step = if self.is(")") {
+                        None
+                    } else {
+                        Some(Box::new(self.simple_stmt()?))
+                    };
                     self.expect(")")?;
                     let body = self.body_or_stmt()?;
-                    return Ok(StmtKind::For { init, cond, step, body });
+                    return Ok(StmtKind::For {
+                        init,
+                        cond,
+                        step,
+                        body,
+                    });
                 }
                 "while" => {
                     self.bump();
@@ -443,7 +595,11 @@ impl<'a> P<'a> {
                 }
                 "return" => {
                     self.bump();
-                    let v = if self.is(";") { None } else { Some(self.expr()?) };
+                    let v = if self.is(";") {
+                        None
+                    } else {
+                        Some(self.expr()?)
+                    };
                     end(self)?;
                     return Ok(StmtKind::Return(v));
                 }
@@ -458,7 +614,13 @@ impl<'a> P<'a> {
     fn simple_stmt(&mut self) -> R<Stmt> {
         let start = self.span().start;
         let kind = self.simple_stmt_kind()?;
-        Ok(Stmt { kind, span: Span { start, end: self.prev_end() } })
+        Ok(Stmt {
+            kind,
+            span: Span {
+                start,
+                end: self.prev_end(),
+            },
+        })
     }
 
     /// A C-style declaration, an assignment, or an expression statement (no trailing `;`).
@@ -468,7 +630,11 @@ impl<'a> P<'a> {
             let name = self.ident()?;
             self.expect(":")?;
             let ty = self.parse_type()?;
-            let init = if self.eat("=") { Some(self.expr()?) } else { None };
+            let init = if self.eat("=") {
+                Some(self.expr()?)
+            } else {
+                None
+            };
             return Ok(StmtKind::Let { name, ty, init });
         }
         // `T name ...` where T is a type word or a declared struct (and not a cast `(T)`).
@@ -485,7 +651,11 @@ impl<'a> P<'a> {
                     self.expect("]")?;
                     return Ok(StmtKind::LocalArray { name, ty, len });
                 }
-                let init = if self.eat("=") { Some(self.expr()?) } else { None };
+                let init = if self.eat("=") {
+                    Some(self.expr()?)
+                } else {
+                    None
+                };
                 return Ok(StmtKind::Let { name, ty, init });
             }
             self.i = save;
@@ -521,14 +691,22 @@ impl<'a> P<'a> {
             let a = self.expr()?;
             self.expect(":")?;
             let b = self.expr()?;
-            let span = Span { start: c.span.start, end: b.span.end };
-            return Ok(Expr { kind: ExprKind::Ternary(Box::new(c), Box::new(a), Box::new(b)), span });
+            let span = Span {
+                start: c.span.start,
+                end: b.span.end,
+            };
+            return Ok(Expr {
+                kind: ExprKind::Ternary(Box::new(c), Box::new(a), Box::new(b)),
+                span,
+            });
         }
         Ok(c)
     }
 
     fn binop(&self) -> Option<(BinOp, u8)> {
-        let Tok::Punct(p) = self.peek() else { return None };
+        let Tok::Punct(p) = self.peek() else {
+            return None;
+        };
         Some(match *p {
             "||" => (BinOp::Or, 1),
             "&&" => (BinOp::And, 2),
@@ -560,8 +738,14 @@ impl<'a> P<'a> {
             }
             self.bump();
             let rhs = self.binary(prec)?;
-            let span = Span { start: lhs.span.start, end: rhs.span.end };
-            lhs = Expr { kind: ExprKind::Binary(op, Box::new(lhs), Box::new(rhs)), span };
+            let span = Span {
+                start: lhs.span.start,
+                end: rhs.span.end,
+            };
+            lhs = Expr {
+                kind: ExprKind::Binary(op, Box::new(lhs), Box::new(rhs)),
+                span,
+            };
         }
         Ok(lhs)
     }
@@ -571,8 +755,14 @@ impl<'a> P<'a> {
         let un = |p: &mut Self, op: UnOp| -> R<Expr> {
             p.bump();
             let e = p.unary()?;
-            let span = Span { start, end: e.span.end };
-            Ok(Expr { kind: ExprKind::Unary(op, Box::new(e)), span })
+            let span = Span {
+                start,
+                end: e.span.end,
+            };
+            Ok(Expr {
+                kind: ExprKind::Unary(op, Box::new(e)),
+                span,
+            })
         };
         if self.is("-") {
             return un(self, UnOp::Neg);
@@ -596,8 +786,14 @@ impl<'a> P<'a> {
             let inc = self.is("++");
             self.bump();
             let e = self.unary()?;
-            let span = Span { start, end: e.span.end };
-            return Ok(Expr { kind: ExprKind::PreIncDec(inc, Box::new(e)), span });
+            let span = Span {
+                start,
+                end: e.span.end,
+            };
+            return Ok(Expr {
+                kind: ExprKind::PreIncDec(inc, Box::new(e)),
+                span,
+            });
         }
         // Cast: `(type) expr`.
         if self.is("(") && self.type_starts(1) {
@@ -606,8 +802,14 @@ impl<'a> P<'a> {
             let ty = self.parse_type()?;
             if self.eat(")") {
                 let e = self.unary()?;
-                let span = Span { start, end: e.span.end };
-                return Ok(Expr { kind: ExprKind::Cast(ty, Box::new(e)), span });
+                let span = Span {
+                    start,
+                    end: e.span.end,
+                };
+                return Ok(Expr {
+                    kind: ExprKind::Cast(ty, Box::new(e)),
+                    span,
+                });
             }
             self.i = save;
         }
@@ -621,17 +823,41 @@ impl<'a> P<'a> {
             if self.eat("[") {
                 let i = self.expr()?;
                 self.expect("]")?;
-                e = Expr { kind: ExprKind::Index(Box::new(e), Box::new(i)), span: Span { start, end: self.prev_end() } };
+                e = Expr {
+                    kind: ExprKind::Index(Box::new(e), Box::new(i)),
+                    span: Span {
+                        start,
+                        end: self.prev_end(),
+                    },
+                };
             } else if self.eat(".") {
                 let f = self.ident()?;
-                e = Expr { kind: ExprKind::Field(Box::new(e), f), span: Span { start, end: self.prev_end() } };
+                e = Expr {
+                    kind: ExprKind::Field(Box::new(e), f),
+                    span: Span {
+                        start,
+                        end: self.prev_end(),
+                    },
+                };
             } else if self.eat("->") {
                 let f = self.ident()?;
-                e = Expr { kind: ExprKind::Arrow(Box::new(e), f), span: Span { start, end: self.prev_end() } };
+                e = Expr {
+                    kind: ExprKind::Arrow(Box::new(e), f),
+                    span: Span {
+                        start,
+                        end: self.prev_end(),
+                    },
+                };
             } else if self.is("++") || self.is("--") {
                 let inc = self.is("++");
                 self.bump();
-                e = Expr { kind: ExprKind::PostIncDec(inc, Box::new(e)), span: Span { start, end: self.prev_end() } };
+                e = Expr {
+                    kind: ExprKind::PostIncDec(inc, Box::new(e)),
+                    span: Span {
+                        start,
+                        end: self.prev_end(),
+                    },
+                };
             } else {
                 return Ok(e);
             }
@@ -665,14 +891,26 @@ impl<'a> P<'a> {
             Tok::Punct("(") => {
                 let e = self.expr()?;
                 self.expect(")")?;
-                return Ok(Expr { kind: e.kind, span: Span { start: span.start, end: self.prev_end() } });
+                return Ok(Expr {
+                    kind: e.kind,
+                    span: Span {
+                        start: span.start,
+                        end: self.prev_end(),
+                    },
+                });
             }
             t => {
                 self.i -= 1;
                 return self.err(format!("expected an expression, found {t:?}"));
             }
         };
-        Ok(Expr { kind, span: Span { start: span.start, end: self.prev_end() } })
+        Ok(Expr {
+            kind,
+            span: Span {
+                start: span.start,
+                end: self.prev_end(),
+            },
+        })
     }
 }
 
@@ -680,7 +918,12 @@ impl<'a> P<'a> {
 /// into the original source.
 pub fn parse_body(body: &str, base: usize) -> Result<Vec<Stmt>, ParseError> {
     let toks = lex(body, base)?;
-    let mut p = P { toks, i: 0, structs: Vec::new(), _src: body };
+    let mut p = P {
+        toks,
+        i: 0,
+        structs: Vec::new(),
+        _src: body,
+    };
     let mut out = Vec::new();
     while !matches!(p.peek(), Tok::Eof) {
         out.push(p.stmt()?);
@@ -708,30 +951,54 @@ mod tests {
             ExprKind::Unary(op, a) => format!("({op:?} {})", show(a)),
             ExprKind::Binary(op, a, b) => format!("({op:?} {} {})", show(a), show(b)),
             ExprKind::Ternary(c, a, b) => format!("(? {} {} {})", show(c), show(a), show(b)),
-            ExprKind::Call(f, args) => format!("{f}({})", args.iter().map(show).collect::<Vec<_>>().join(", ")),
+            ExprKind::Call(f, args) => format!(
+                "{f}({})",
+                args.iter().map(show).collect::<Vec<_>>().join(", ")
+            ),
             ExprKind::Index(a, i) => format!("{}[{}]", show(a), show(i)),
             ExprKind::Field(a, f) => format!("{}.{f}", show(a)),
             ExprKind::Arrow(a, f) => format!("{}->{f}", show(a)),
-            ExprKind::Cast(t, a) => format!("(cast {}{} {})", t.base, "*".repeat(t.pointer_depth), show(a)),
-            ExprKind::PreIncDec(i, a) => format!("(pre{} {})", if *i { "++" } else { "--" }, show(a)),
-            ExprKind::PostIncDec(i, a) => format!("(post{} {})", if *i { "++" } else { "--" }, show(a)),
+            ExprKind::Cast(t, a) => format!(
+                "(cast {}{} {})",
+                t.base,
+                "*".repeat(t.pointer_depth),
+                show(a)
+            ),
+            ExprKind::PreIncDec(i, a) => {
+                format!("(pre{} {})", if *i { "++" } else { "--" }, show(a))
+            }
+            ExprKind::PostIncDec(i, a) => {
+                format!("(post{} {})", if *i { "++" } else { "--" }, show(a))
+            }
         }
     }
 
     #[test]
     fn precedence() {
         assert_eq!(show(&e("a + b * c - d")), "(Sub (Add a (Mul b c)) d)");
-        assert_eq!(show(&e("x >= w || y >= h && z")), "(Or (Ge x w) (And (Ge y h) z))");
-        assert_eq!(show(&e("b | (g << 8u) | 0xff000000u")), "(BitOr (BitOr b (Shl g 8u)) 4278190080u)");
+        assert_eq!(
+            show(&e("x >= w || y >= h && z")),
+            "(Or (Ge x w) (And (Ge y h) z))"
+        );
+        assert_eq!(
+            show(&e("b | (g << 8u) | 0xff000000u")),
+            "(BitOr (BitOr b (Shl g 8u)) 4278190080u)"
+        );
         assert_eq!(show(&e("-a * b")), "(Mul (Neg a) b)");
         assert_eq!(show(&e("a < b ? 1.0f : 2.5f")), "(? (Lt a b) 1f 2.5f)");
     }
 
     #[test]
     fn postfix_and_casts() {
-        assert_eq!(show(&e("((unsigned int*)pixels)[idx]")), "(cast unsigned int* pixels)[idx]");
+        assert_eq!(
+            show(&e("((unsigned int*)pixels)[idx]")),
+            "(cast unsigned int* pixels)[idx]"
+        );
         assert_eq!(show(&e("cam->grid.z")), "cam->grid.z");
-        assert_eq!(show(&e("block_id().x * block_dim().x")), "(Mul block_id().x block_dim().x)");
+        assert_eq!(
+            show(&e("block_id().x * block_dim().x")),
+            "(Mul block_id().x block_dim().x)"
+        );
         assert_eq!(show(&e("(float)x / 2")), "(Div (cast float x) 2)");
         assert_eq!(show(&e("(a)")), "a");
     }
@@ -756,7 +1023,12 @@ mod tests {
                 _ => "?",
             })
             .collect();
-        assert_eq!(kinds, ["let", "let", "for", "struct", "let", "shared", "while", "return"]);
+        assert_eq!(
+            kinds,
+            [
+                "let", "let", "for", "struct", "let", "shared", "while", "return"
+            ]
+        );
     }
 
     /// Every example kernel in the repository parses.

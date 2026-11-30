@@ -146,11 +146,21 @@ pub enum Op {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Node {
     Def(Val, Op),
-    Store { ptr: Val, val: Val },
+    Store {
+        ptr: Val,
+        val: Val,
+    },
     WriteVar(Var, Val),
-    If { cond: Val, then: Vec<Node>, els: Vec<Node> },
+    If {
+        cond: Val,
+        then: Vec<Node>,
+        els: Vec<Node>,
+    },
     /// Runs `body`, then `latch`, forever; `Break` leaves, `Continue` goes to `latch`.
-    Loop { body: Vec<Node>, latch: Vec<Node> },
+    Loop {
+        body: Vec<Node>,
+        latch: Vec<Node>,
+    },
     Break,
     Continue,
     Return,
@@ -184,19 +194,42 @@ impl Func {
 // ---------------------------------------------------------------- lowering
 
 pub fn lower_kernel(source: &str, kernel: &Kernel) -> Result<Func, ParseError> {
-    let base = kernel.span.start + source[kernel.span.start..].find('{').map(|i| i + 1).unwrap_or(0);
+    let base = kernel.span.start
+        + source[kernel.span.start..]
+            .find('{')
+            .map(|i| i + 1)
+            .unwrap_or(0);
     let stmts = parse_body(&kernel.body, base)?;
     let mut params = Vec::new();
     let mut off = 0u32;
     for p in &kernel.params {
-        let ty = param_ty(&p.ty.base, p.ty.pointer_depth, p.address_space)
-            .ok_or_else(|| err(format!("parameter `{}`: type not supported yet", p.name), kernel.span))?;
+        let ty = param_ty(&p.ty.base, p.ty.pointer_depth, p.address_space).ok_or_else(|| {
+            err(
+                format!("parameter `{}`: type not supported yet", p.name),
+                kernel.span,
+            )
+        })?;
         let size = ty.size();
         off = off.next_multiple_of(size);
-        params.push(Param { name: p.name.clone(), ty, offset: off });
+        params.push(Param {
+            name: p.name.clone(),
+            ty,
+            offset: off,
+        });
         off += size;
     }
-    let mut cx = Cx { f: Func { name: kernel.name.clone(), params, params_bytes: off, vals: vec![], vars: vec![], body: vec![] }, scopes: vec![HashMap::new()], out: vec![vec![]] };
+    let mut cx = Cx {
+        f: Func {
+            name: kernel.name.clone(),
+            params,
+            params_bytes: off,
+            vals: vec![],
+            vars: vec![],
+            body: vec![],
+        },
+        scopes: vec![HashMap::new()],
+        out: vec![vec![]],
+    };
     for (i, p) in cx.f.params.clone().iter().enumerate() {
         let v = cx.def(p.ty.clone(), Op::Param(i as u32));
         cx.scopes[0].insert(p.name.clone(), Binding::Value(v));
@@ -207,7 +240,9 @@ pub fn lower_kernel(source: &str, kernel: &Kernel) -> Result<Func, ParseError> {
 }
 
 fn err(msg: impl Into<String>, span: Span) -> ParseError {
-    ParseError { diagnostic: Diagnostic::new(msg, span) }
+    ParseError {
+        diagnostic: Diagnostic::new(msg, span),
+    }
 }
 
 fn param_ty(base: &TypeName, depth: usize, space: Option<AddressSpace>) -> Option<Ty> {
@@ -221,7 +256,14 @@ fn param_ty(base: &TypeName, depth: usize, space: Option<AddressSpace>) -> Optio
     };
     match depth {
         0 => Some(scalar),
-        1 => Some(Ty::Ptr(if space == Some(AddressSpace::Shared) { Space::Shared } else { Space::Global }, Box::new(scalar))),
+        1 => Some(Ty::Ptr(
+            if space == Some(AddressSpace::Shared) {
+                Space::Shared
+            } else {
+                Space::Global
+            },
+            Box::new(scalar),
+        )),
         _ => None,
     }
 }
@@ -330,7 +372,8 @@ impl Cx {
     fn stmt(&mut self, s: &Stmt) -> R<()> {
         match &s.kind {
             StmtKind::Let { name, ty, init } => {
-                let t = type_of(ty).ok_or_else(|| err(format!("type `{}` not supported yet", ty.base), s.span))?;
+                let t = type_of(ty)
+                    .ok_or_else(|| err(format!("type `{}` not supported yet", ty.base), s.span))?;
                 let var = Var(self.f.vars.len() as u32);
                 self.f.vars.push((name.clone(), t.clone()));
                 let init = match init {
@@ -341,7 +384,10 @@ impl Cx {
                     None => self.zero(&t),
                 };
                 self.emit(Node::WriteVar(var, init));
-                self.scopes.last_mut().unwrap().insert(name.clone(), Binding::Var(var));
+                self.scopes
+                    .last_mut()
+                    .unwrap()
+                    .insert(name.clone(), Binding::Var(var));
             }
             StmtKind::Assign { lhs, op, rhs } => {
                 let r = self.rvalue(rhs)?;
@@ -358,7 +404,9 @@ impl Cx {
                 ExprKind::PreIncDec(..) | ExprKind::PostIncDec(..) => {
                     self.rvalue(e)?;
                 }
-                ExprKind::Call(name, args) if name == "block_barrier" && args.is_empty() => self.emit(Node::Barrier),
+                ExprKind::Call(name, args) if name == "block_barrier" && args.is_empty() => {
+                    self.emit(Node::Barrier)
+                }
                 _ => {
                     self.rvalue(e)?;
                 }
@@ -370,7 +418,12 @@ impl Cx {
                 let els = self.region(|cx| cx.stmts(els))?;
                 self.emit(Node::If { cond: c, then, els });
             }
-            StmtKind::For { init, cond, step, body } => {
+            StmtKind::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
                 self.scopes.push(HashMap::new());
                 if let Some(i) = init {
                     self.stmt(i)?;
@@ -391,9 +444,15 @@ impl Cx {
                 let nodes = self.region(|cx| cx.stmts(b))?;
                 self.out.last_mut().unwrap().extend(nodes);
             }
-            StmtKind::Shared { .. } => return Err(err("shared arrays are not supported by the IR yet", s.span)),
-            StmtKind::LocalArray { .. } => return Err(err("local arrays are not supported by the IR yet", s.span)),
-            StmtKind::Struct { .. } => return Err(err("structs are not supported by the IR yet", s.span)),
+            StmtKind::Shared { .. } => {
+                return Err(err("shared arrays are not supported by the IR yet", s.span));
+            }
+            StmtKind::LocalArray { .. } => {
+                return Err(err("local arrays are not supported by the IR yet", s.span));
+            }
+            StmtKind::Struct { .. } => {
+                return Err(err("structs are not supported by the IR yet", s.span));
+            }
         }
         Ok(())
     }
@@ -404,7 +463,11 @@ impl Cx {
                 let v = cx.rvalue(c)?;
                 let v = cx.conv(v, &Ty::Bool);
                 let nv = cx.def(Ty::Bool, Op::Un(Un::Not, v));
-                cx.emit(Node::If { cond: nv, then: vec![Node::Break], els: vec![] });
+                cx.emit(Node::If {
+                    cond: nv,
+                    then: vec![Node::Break],
+                    els: vec![],
+                });
             }
             cx.stmts(body)
         })?;
@@ -420,7 +483,9 @@ impl Cx {
         let from = self.ty(v);
         match (&from, to) {
             (Ty::Ptr(..), Ty::Ptr(..)) => Ok(v),
-            (Ty::Ptr(..), _) | (_, Ty::Ptr(..)) => Err(err(format!("cannot assign {from} to {to}"), span)),
+            (Ty::Ptr(..), _) | (_, Ty::Ptr(..)) => {
+                Err(err(format!("cannot assign {from} to {to}"), span))
+            }
             _ => Ok(self.conv(v, to)),
         }
     }
@@ -434,17 +499,27 @@ impl Cx {
                     self.emit(Node::WriteVar(var, v));
                     Ok(())
                 }
-                Some(Binding::Value(_)) => Err(err(format!("`{n}` is a parameter and cannot be assigned"), lhs.span)),
+                Some(Binding::Value(_)) => Err(err(
+                    format!("`{n}` is a parameter and cannot be assigned"),
+                    lhs.span,
+                )),
                 None => Err(err(format!("unknown name `{n}`"), lhs.span)),
             },
             ExprKind::Index(..) | ExprKind::Unary(UnOp::Deref, _) => {
                 let ptr = self.address(lhs)?;
                 let elem = self.ty(ptr).pointee().unwrap().clone();
-                let v = self.assign_conv(value, if elem == Ty::U8 { &Ty::U32 } else { &elem }, lhs.span)?;
+                let v = self.assign_conv(
+                    value,
+                    if elem == Ty::U8 { &Ty::U32 } else { &elem },
+                    lhs.span,
+                )?;
                 self.emit(Node::Store { ptr, val: v });
                 Ok(())
             }
-            _ => Err(err("this kind of assignment target is not supported yet", lhs.span)),
+            _ => Err(err(
+                "this kind of assignment target is not supported yet",
+                lhs.span,
+            )),
         }
     }
 
@@ -453,7 +528,11 @@ impl Cx {
         match &e.kind {
             ExprKind::Index(p, i) => {
                 let p = self.rvalue(p)?;
-                let elem = self.ty(p).pointee().cloned().ok_or_else(|| err("indexing a non-pointer", e.span))?;
+                let elem = self
+                    .ty(p)
+                    .pointee()
+                    .cloned()
+                    .ok_or_else(|| err("indexing a non-pointer", e.span))?;
                 let i = self.rvalue(i)?;
                 if !self.ty(i).is_int() {
                     return Err(err("index must be an integer", e.span));
@@ -492,7 +571,10 @@ impl Cx {
             return Ok(self.def(ta, Op::PtrAdd(a, off)));
         }
         if matches!(ta, Ty::Ptr(..)) || matches!(tb, Ty::Ptr(..)) {
-            return Err(err("pointer arithmetic other than ptr + int is not supported", span));
+            return Err(err(
+                "pointer arithmetic other than ptr + int is not supported",
+                span,
+            ));
         }
         match op {
             BinOp::And | BinOp::Or => {
@@ -501,7 +583,11 @@ impl Cx {
                 Ok(self.def(Ty::Bool, Op::Bin(k, a, b)))
             }
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                let t = if ta == Ty::Bool && tb == Ty::Bool && matches!(op, BinOp::Eq | BinOp::Ne) { Ty::Bool } else { self.common(&ta, &tb) };
+                let t = if ta == Ty::Bool && tb == Ty::Bool && matches!(op, BinOp::Eq | BinOp::Ne) {
+                    Ty::Bool
+                } else {
+                    self.common(&ta, &tb)
+                };
                 let (a, b) = (self.conv(a, &t), self.conv(b, &t));
                 let c = match op {
                     BinOp::Eq => Cmp::Eq,
@@ -582,7 +668,11 @@ impl Cx {
                 }
                 UnOp::BitNot => {
                     let v = self.rvalue(a)?;
-                    let t = if self.ty(v) == Ty::U32 { Ty::U32 } else { Ty::I32 };
+                    let t = if self.ty(v) == Ty::U32 {
+                        Ty::U32
+                    } else {
+                        Ty::I32
+                    };
                     if !self.ty(v).is_int() {
                         return Err(err("`~` on a non-integer", e.span));
                     }
@@ -612,11 +702,18 @@ impl Cx {
                 self.load(p)
             }
             ExprKind::Cast(t, a) => {
-                let to = type_of(t).ok_or_else(|| err(format!("cast to `{}` not supported yet", t.base), e.span))?;
+                let to = type_of(t).ok_or_else(|| {
+                    err(format!("cast to `{}` not supported yet", t.base), e.span)
+                })?;
                 let v = self.rvalue(a)?;
                 match (self.ty(v), &to) {
-                    (Ty::Ptr(s, _), Ty::Ptr(_, elem)) => Ok(self.def(Ty::Ptr(s, elem.clone()), Op::Conv(v))),
-                    (Ty::Ptr(..), _) | (_, Ty::Ptr(..)) => Err(err("casts between pointers and integers are not supported", e.span)),
+                    (Ty::Ptr(s, _), Ty::Ptr(_, elem)) => {
+                        Ok(self.def(Ty::Ptr(s, elem.clone()), Op::Conv(v)))
+                    }
+                    (Ty::Ptr(..), _) | (_, Ty::Ptr(..)) => Err(err(
+                        "casts between pointers and integers are not supported",
+                        e.span,
+                    )),
                     _ if to == Ty::U8 => {
                         let u = self.conv(v, &Ty::U32);
                         let m = self.konst(Ty::U32, 0xFF);
@@ -654,7 +751,11 @@ impl Cx {
                 let one = self.one(&t);
                 let new = self.def(t, Op::Bin(if *inc { Bin::Add } else { Bin::Sub }, old, one));
                 self.store_to(a, new)?;
-                Ok(if matches!(e.kind, ExprKind::PreIncDec(..)) { new } else { old })
+                Ok(if matches!(e.kind, ExprKind::PreIncDec(..)) {
+                    new
+                } else {
+                    old
+                })
             }
         }
     }
@@ -670,7 +771,13 @@ impl Cx {
         for a in args {
             vals.push(self.rvalue(a)?);
         }
-        let arity = |n: usize| if vals.len() == n { Ok(()) } else { Err(err(format!("`{name}` takes {n} argument(s)"), span)) };
+        let arity = |n: usize| {
+            if vals.len() == n {
+                Ok(())
+            } else {
+                Err(err(format!("`{name}` takes {n} argument(s)"), span))
+            }
+        };
         let conv_to = |cx: &mut Self, t: Ty| -> R<Val> {
             arity(1)?;
             Ok(cx.conv(vals[0], &t))
@@ -687,9 +794,17 @@ impl Cx {
             }
             "fminf" | "fmaxf" | "min" | "max" => {
                 arity(2)?;
-                let t = if name.starts_with('f') { Ty::F32 } else { self.common(&self.ty(vals[0]), &self.ty(vals[1])) };
+                let t = if name.starts_with('f') {
+                    Ty::F32
+                } else {
+                    self.common(&self.ty(vals[0]), &self.ty(vals[1]))
+                };
                 let (a, b) = (self.conv(vals[0], &t), self.conv(vals[1], &t));
-                let k = if name.ends_with("minf") || name == "min" { Bin::Min } else { Bin::Max };
+                let k = if name.ends_with("minf") || name == "min" {
+                    Bin::Min
+                } else {
+                    Bin::Max
+                };
                 Ok(self.def(t, Op::Bin(k, a, b)))
             }
             "fabsf" | "floorf" | "ceilf" | "truncf" | "sqrtf" | "rsqrtf" | "sinf" | "cosf" => {
@@ -707,7 +822,10 @@ impl Cx {
                 };
                 Ok(self.def(Ty::F32, Op::Math(m, a)))
             }
-            _ => Err(err(format!("call to `{name}` is not supported by the IR yet"), span)),
+            _ => Err(err(
+                format!("call to `{name}` is not supported by the IR yet"),
+                span,
+            )),
         }
     }
 }
@@ -718,7 +836,14 @@ impl fmt::Display for Func {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "kernel {}(", self.name)?;
         for (i, p) in self.params.iter().enumerate() {
-            write!(f, "{}{}: {} @{}", if i > 0 { ", " } else { "" }, p.name, p.ty, p.offset)?;
+            write!(
+                f,
+                "{}{}: {} @{}",
+                if i > 0 { ", " } else { "" },
+                p.name,
+                p.ty,
+                p.offset
+            )?;
         }
         writeln!(f, ") {{")?;
         self.print(f, &self.body, 1)?;
@@ -733,7 +858,9 @@ impl Func {
             match n {
                 Node::Def(v, op) => writeln!(f, "{ind}%{}: {} = {op:?}", v.0, self.ty(*v))?,
                 Node::Store { ptr, val } => writeln!(f, "{ind}store %{} <- %{}", ptr.0, val.0)?,
-                Node::WriteVar(var, v) => writeln!(f, "{ind}{} = %{}", self.vars[var.0 as usize].0, v.0)?,
+                Node::WriteVar(var, v) => {
+                    writeln!(f, "{ind}{} = %{}", self.vars[var.0 as usize].0, v.0)?
+                }
                 Node::If { cond, then, els } => {
                     writeln!(f, "{ind}if %{} {{", cond.0)?;
                     self.print(f, then, depth + 1)?;
@@ -763,11 +890,18 @@ mod tests {
 
     #[test]
     fn gradient_lowers() {
-        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/gradient.neo")).unwrap();
+        let src = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/gradient.neo"
+        ))
+        .unwrap();
         let prog = crate::parse(&src).unwrap();
         let f = lower_kernel(&src, &prog.kernels[0]).unwrap();
         let text = f.to_string();
-        assert!(text.contains("pixels: global u8* @0, width: u32 @8, height: u32 @12"), "{text}");
+        assert!(
+            text.contains("pixels: global u8* @0, width: u32 @8, height: u32 @12"),
+            "{text}"
+        );
         assert!(text.contains("Return"));
         assert_eq!(f.params_bytes, 16);
     }

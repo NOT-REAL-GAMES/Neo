@@ -17,7 +17,15 @@ fn main() -> Result<(), String> {
     for l in neo_amd::llvm::disassemble(&code, "gfx1036")? {
         println!("  {l}");
     }
-    let k = Kernel { name: "global_ids".into(), code, vgprs: 5, sgprs: 10, lds_bytes: 0, params_bytes: 8, params: vec![] };
+    let k = Kernel {
+        name: "global_ids".into(),
+        code,
+        vgprs: 5,
+        sgprs: 10,
+        lds_bytes: 0,
+        params_bytes: 8,
+        params: vec![],
+    };
 
     let gpu = Gpu::open_igpu()?;
     println!("device: {}", gpu.dev.name());
@@ -25,9 +33,19 @@ fn main() -> Result<(), String> {
     let n = (groups * block) as usize;
     let mut out = gpu.alloc((n * 4) as u64)?;
     out.dwords()[..n].fill(0xDEAD_BEEF);
-    let t = gpu.launch(&k, &out.va.to_le_bytes(), [groups, 1, 1], [block, 1, 1], &[&out])?;
+    let t = gpu.launch(
+        &k,
+        &out.va.to_le_bytes(),
+        [groups, 1, 1],
+        [block, 1, 1],
+        &[&out],
+    )?;
     let got = out.dwords()[..n].to_vec();
-    let bad = got.iter().enumerate().filter(|(i, v)| **v != *i as u32).count();
+    let bad = got
+        .iter()
+        .enumerate()
+        .filter(|(i, v)| **v != *i as u32)
+        .count();
     println!("{n} lanes in {t:?}: {} correct, {bad} wrong", n - bad);
 
     // Picture: one pixel per lane (64 x 64), hue from the value's wave (32 lanes), brightness
@@ -46,7 +64,9 @@ fn main() -> Result<(), String> {
         img.put_pixel(i as u32 % 64, i as u32 / 64, image::Rgb(px));
     }
     let big = image::imageops::resize(&img, 512, 512, image::imageops::FilterType::Nearest);
-    let path = std::env::args().nth(1).unwrap_or("target/m1-global-ids.png".into());
+    let path = std::env::args()
+        .nth(1)
+        .unwrap_or("target/m1-global-ids.png".into());
     big.save(&path).map_err(|e| e.to_string())?;
     println!("wrote {path}");
     if bad == 0 { Ok(()) } else { Err("FAIL".into()) }
@@ -64,5 +84,9 @@ fn hsv(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
         _ => (c, 0.0, x),
     };
     let m = v - c;
-    (((r + m) * 255.0) as u8, ((g + m) * 255.0) as u8, ((b + m) * 255.0) as u8)
+    (
+        ((r + m) * 255.0) as u8,
+        ((g + m) * 255.0) as u8,
+        ((b + m) * 255.0) as u8,
+    )
 }

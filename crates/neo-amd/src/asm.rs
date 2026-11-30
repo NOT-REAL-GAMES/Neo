@@ -49,7 +49,17 @@ impl Opnd {
             I(v) if (-16..=-1).contains(&v) => (192 + (-v) as u32, None),
             I(v) => (255, Some(v as u32)),
             F(f) => {
-                let inline = [(0.5f32, 240u32), (-0.5, 241), (1.0, 242), (-1.0, 243), (2.0, 244), (-2.0, 245), (4.0, 246), (-4.0, 247)];
+                let inline = [
+                    (0.5f32, 240u32),
+                    (-0.5, 241),
+                    (1.0, 242),
+                    (-1.0, 243),
+                    (2.0, 244),
+                    (-2.0, 245),
+                    (4.0, 246),
+                    (-4.0, 247),
+                    (f32::from_bits(0x3E22_F983), 248),
+                ];
                 if f.to_bits() == 0 {
                     return (128, None);
                 }
@@ -99,7 +109,9 @@ const REMOVED_ON_RDNA2: [&str; 4] = ["v_mad_f32", "v_mac_f32", "v_madmk_f32", "v
 fn check_name(name: &str) {
     for r in REMOVED_ON_RDNA2 {
         if name == r || name.starts_with(&format!("{r}_")) {
-            panic!("`{name}` does not exist on RDNA 2 and later; use v_fma_f32 or v_mul_f32 + v_add_f32");
+            panic!(
+                "`{name}` does not exist on RDNA 2 and later; use v_fma_f32 or v_mul_f32 + v_add_f32"
+            );
         }
     }
 }
@@ -155,7 +167,10 @@ impl Asm {
         for l in lits.iter().flatten() {
             match seen {
                 None => seen = Some(*l),
-                Some(s) => assert_eq!(s, *l, "GFX10 allows only one distinct literal per instruction"),
+                Some(s) => assert_eq!(
+                    s, *l,
+                    "GFX10 allows only one distinct literal per instruction"
+                ),
             }
         }
         if let Some(l) = seen {
@@ -169,7 +184,8 @@ impl Asm {
         let op = op_in(ops::SOP2, name, "SOP2");
         let ((s0, l0), (s1, l1)) = (a.src(), b.src());
         assert!(s0 < 256 && s1 < 256, "SOP2 sources must be scalar");
-        self.words.push((0b10 << 30) | (op << 23) | (dst.sdst() << 16) | (s1 << 8) | s0);
+        self.words
+            .push((0b10 << 30) | (op << 23) | (dst.sdst() << 16) | (s1 << 8) | s0);
         self.push_lit(&[l0, l1]);
     }
 
@@ -177,26 +193,30 @@ impl Asm {
         let op = op_in(ops::SOP1, name, "SOP1");
         let (s0, l0) = a.src();
         assert!(s0 < 256, "SOP1 source must be scalar");
-        self.words.push((0b1_0111_1101 << 23) | (dst.sdst() << 16) | (op << 8) | s0);
+        self.words
+            .push((0b1_0111_1101 << 23) | (dst.sdst() << 16) | (op << 8) | s0);
         self.push_lit(&[l0]);
     }
 
     pub fn sopk(&mut self, name: &str, dst: Opnd, simm16: u16) {
         let op = op_in(ops::SOPK, name, "SOPK");
-        self.words.push((0b1011 << 28) | (op << 23) | (dst.sdst() << 16) | simm16 as u32);
+        self.words
+            .push((0b1011 << 28) | (op << 23) | (dst.sdst() << 16) | simm16 as u32);
     }
 
     pub fn sopc(&mut self, name: &str, a: Opnd, b: Opnd) {
         let op = op_in(ops::SOPC, name, "SOPC");
         let ((s0, l0), (s1, l1)) = (a.src(), b.src());
         assert!(s0 < 256 && s1 < 256, "SOPC sources must be scalar");
-        self.words.push((0b1_0111_1110 << 23) | (op << 16) | (s1 << 8) | s0);
+        self.words
+            .push((0b1_0111_1110 << 23) | (op << 16) | (s1 << 8) | s0);
         self.push_lit(&[l0, l1]);
     }
 
     pub fn sopp(&mut self, name: &str, simm16: u16) {
         let op = op_in(ops::SOPP, name, "SOPP");
-        self.words.push((0b1_0111_1111 << 23) | (op << 16) | simm16 as u32);
+        self.words
+            .push((0b1_0111_1111 << 23) | (op << 16) | simm16 as u32);
     }
 
     /// A SOPP branch (`s_branch`, `s_cbranch_execz`, `s_cbranch_scc0`, ...) to `target`.
@@ -225,7 +245,8 @@ impl Asm {
         let op = op_in(ops::SMEM, name, "SMEM");
         assert!(sbase % 2 == 0, "SMEM base must be an even SGPR");
         assert!(offset < (1 << 20), "SMEM offset too large");
-        self.words.push((0b111101 << 26) | (op << 18) | (sdata << 6) | (sbase >> 1));
+        self.words
+            .push((0b111101 << 26) | (op << 18) | (sdata << 6) | (sbase >> 1));
         self.words.push((125 << 25) | offset);
     }
 
@@ -235,7 +256,8 @@ impl Asm {
         check_name(name);
         let op = op_in(ops::VOP1, name, "VOP1");
         let (s0, l0) = a.src();
-        self.words.push((0b0111111 << 25) | (dst.vgpr() << 17) | (op << 9) | s0);
+        self.words
+            .push((0b0111111 << 25) | (dst.vgpr() << 17) | (op << 9) | s0);
         self.push_lit(&[l0]);
     }
 
@@ -244,7 +266,8 @@ impl Asm {
         check_name(name);
         let op = op_in(ops::VOP2, name, "VOP2");
         let (s0, l0) = a.src();
-        self.words.push((op << 25) | (dst.vgpr() << 17) | (b.vgpr() << 9) | s0);
+        self.words
+            .push((op << 25) | (dst.vgpr() << 17) | (b.vgpr() << 9) | s0);
         self.push_lit(&[l0]);
     }
 
@@ -252,7 +275,8 @@ impl Asm {
     pub fn vopc(&mut self, name: &str, a: Opnd, b: Opnd) {
         let op = op_in(ops::VOPC, name, "VOPC");
         let (s0, l0) = a.src();
-        self.words.push((0b0111110 << 25) | (op << 17) | (b.vgpr() << 9) | s0);
+        self.words
+            .push((0b0111110 << 25) | (op << 17) | (b.vgpr() << 9) | s0);
         self.push_lit(&[l0]);
     }
 
@@ -272,7 +296,8 @@ impl Asm {
             lits[i] = lit;
         }
         self.words.push((0b110101 << 26) | (op << 16) | d);
-        self.words.push(((neg & 7) << 29) | (f[2] << 18) | (f[1] << 9) | f[0]);
+        self.words
+            .push(((neg & 7) << 29) | (f[2] << 18) | (f[1] << 9) | f[0]);
         self.push_lit(&lits);
     }
 
@@ -287,7 +312,8 @@ impl Asm {
             f[i] = code;
             lits[i] = lit;
         }
-        self.words.push((0b110101 << 26) | (op << 16) | (sdst.sdst() << 8) | dst.vgpr());
+        self.words
+            .push((0b110101 << 26) | (op << 16) | (sdst.sdst() << 8) | dst.vgpr());
         self.words.push((f[2] << 18) | (f[1] << 9) | f[0]);
         self.push_lit(&lits);
     }
@@ -296,28 +322,49 @@ impl Asm {
 
     /// `global_*`: with `saddr` = Some(even SGPR) the address is saddr + 32-bit `vaddr` offset;
     /// with None, `vaddr` is a 64-bit VGPR pair. `vdst` for loads, `data` for stores/atomics.
-    pub fn global(&mut self, name: &str, vdst: u32, vaddr: u32, data: u32, saddr: Option<u32>, offset: i32) {
+    pub fn global(
+        &mut self,
+        name: &str,
+        vdst: u32,
+        vaddr: u32,
+        data: u32,
+        saddr: Option<u32>,
+        offset: i32,
+    ) {
         let op = op_in(ops::FLAT, name, "FLAT/GLOBAL");
-        assert!((-2048..2048).contains(&offset), "global offset out of range");
+        assert!(
+            (-2048..2048).contains(&offset),
+            "global offset out of range"
+        );
         let glc = name.contains("atomic") as u32; // return the pre-op value for atomics
         let sa = saddr.unwrap_or(125);
-        self.words.push((0b110111 << 26) | (op << 18) | (glc << 16) | (2 << 14) | (offset as u32 & 0xFFF));
-        self.words.push((vdst << 24) | (sa << 16) | (data << 8) | vaddr);
+        self.words.push(
+            (0b110111 << 26) | (op << 18) | (glc << 16) | (2 << 14) | (offset as u32 & 0xFFF),
+        );
+        self.words
+            .push((vdst << 24) | (sa << 16) | (data << 8) | vaddr);
     }
 
     /// LDS: `ds_read_b32` (vdst, addr), `ds_write_b32` (addr, data0), `ds_add_u32`, ...
     pub fn ds(&mut self, name: &str, vdst: u32, addr: u32, data0: u32, offset: u16) {
         let op = op_in(ops::DS, name, "DS");
-        self.words.push((0b110110 << 26) | (op << 18) | offset as u32);
+        self.words
+            .push((0b110110 << 26) | (op << 18) | offset as u32);
         self.words.push((vdst << 24) | (data0 << 8) | addr);
     }
 
     /// Resolves branch targets. Returns the code dwords.
     pub fn finish(mut self) -> Vec<u32> {
         for (at, l) in std::mem::take(&mut self.fixups) {
-            let target = *self.labels.get(&l).unwrap_or_else(|| panic!("label {l:?} never bound"));
+            let target = *self
+                .labels
+                .get(&l)
+                .unwrap_or_else(|| panic!("label {l:?} never bound"));
             let delta = target as i64 - (at as i64 + 1);
-            assert!((-32768..32768).contains(&delta), "branch out of simm16 range");
+            assert!(
+                (-32768..32768).contains(&delta),
+                "branch out of simm16 range"
+            );
             self.words[at] = (self.words[at] & 0xFFFF_0000) | (delta as i16 as u16 as u32);
         }
         self.words
