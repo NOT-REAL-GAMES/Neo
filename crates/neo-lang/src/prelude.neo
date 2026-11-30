@@ -1,0 +1,169 @@
+// Neo's runtime helpers for mesh and instance buffers, written in Neo and inlined at each call.
+// They read the same buffer format as neo-runtime's CUDA prelude (resource_types.rs,
+// resource_packing.rs). A helper has one `return`, at its end. Attributes are passed by index
+// (0xffffffff when missing) instead of by pointer. Loads sit behind `if`s, never behind `&&`
+// or `?:`, because those evaluate both sides and an out-of-range load would fault.
+
+struct NeoMeshHeader {
+    u32 magic;
+    u32 version;
+    u32 header_bytes;
+    u32 vertex_count;
+    u32 vertex_stride;
+    u32 vertex_bytes_offset;
+    u32 index_count;
+    u32 index_format;
+    u32 index_bytes_offset;
+    u32 attr_count;
+    u32 attr_bytes_offset;
+    u32 topology;
+};
+
+struct NeoInstanceHeader {
+    u32 magic;
+    u32 version;
+    u32 header_bytes;
+    u32 instance_count;
+    u32 instance_stride;
+    u32 instance_bytes_offset;
+    u32 attr_count;
+    u32 attr_bytes_offset;
+    u32 layout_kind;
+    u32 group_size;
+};
+
+struct NeoAttribute {
+    u32 semantic;
+    u32 format;
+    u32 offset;
+    u32 reserved;
+};
+
+fn neo_mesh_vertex_count(mesh: global u8*) -> u32 {
+    return ((NeoMeshHeader*)mesh)->vertex_count;
+}
+
+fn neo_mesh_index_count(mesh: global u8*) -> u32 {
+    return ((NeoMeshHeader*)mesh)->index_count;
+}
+
+fn neo_instance_count(instances: global u8*) -> u32 {
+    return ((NeoInstanceHeader*)instances)->instance_count;
+}
+
+fn neo_instance_stride(instances: global u8*) -> u32 {
+    return ((NeoInstanceHeader*)instances)->instance_stride;
+}
+
+fn neo_instance_layout_kind(instances: global u8*) -> u32 {
+    let h: NeoInstanceHeader* = (NeoInstanceHeader*)instances;
+    return h->version >= 2u ? h->layout_kind : 0u;
+}
+
+fn neo_instance_group_size(instances: global u8*) -> u32 {
+    let h: NeoInstanceHeader* = (NeoInstanceHeader*)instances;
+    let g: u32 = h->version >= 2u ? h->group_size : 1u;
+    return g == 0u ? 1u : g;
+}
+
+fn neo_instance_format_size(format: u32) -> u32 {
+    return format == 1u ? 8u : format == 2u ? 12u : format == 3u ? 16u : format == 4u ? 4u : 0u;
+}
+
+// Index of the first attribute with `semantic`, or 0xffffffff.
+fn neo_instance_find_attr(instances: global u8*, semantic: u32) -> u32 {
+    let h: NeoInstanceHeader* = (NeoInstanceHeader*)instances;
+    let attrs: NeoAttribute* = (NeoAttribute*)(instances + h->attr_bytes_offset);
+    let found: u32 = 0xffffffffu;
+    for (unsigned int i = 0u; i < h->attr_count; ++i) {
+        if (found == 0xffffffffu && attrs[i].semantic == semantic) {
+            found = i;
+        }
+    }
+    return found;
+}
+
+fn neo_instance_attr_format(instances: global u8*, attr: u32) -> u32 {
+    let h: NeoInstanceHeader* = (NeoInstanceHeader*)instances;
+    let attrs: NeoAttribute* = (NeoAttribute*)(instances + h->attr_bytes_offset);
+    return attrs[attr].format;
+}
+
+// Byte offset, from the start of the buffer, of attribute `attr` of instance `instance_id`.
+fn neo_instance_attr_offset(instances: global u8*, attr: u32, instance_id: u32) -> u32 {
+    let h: NeoInstanceHeader* = (NeoInstanceHeader*)instances;
+    let attrs: NeoAttribute* = (NeoAttribute*)(instances + h->attr_bytes_offset);
+    let kind: u32 = neo_instance_layout_kind(instances);
+    let size: u32 = neo_instance_format_size(attrs[attr].format);
+    let off: u32 = h->instance_bytes_offset + instance_id * h->instance_stride + attrs[attr].offset;
+    if (kind == 1u) {
+        off = h->instance_bytes_offset + attrs[attr].offset + instance_id * size;
+    }
+    if (kind == 2u) {
+        let gs: u32 = neo_instance_group_size(instances);
+        let group: u32 = instance_id / gs;
+        let lane: u32 = instance_id - group * gs;
+        off = h->instance_bytes_offset + attrs[attr].offset + group * gs * size + lane * size;
+    }
+    return off;
+}
+
+fn neo_instance_position3f(instances: global u8*, instance_id: u32) -> vec3f {
+    let r: vec3f = make_float3(0.0f, 0.0f, 0.0f);
+    let attr: u32 = neo_instance_find_attr(instances, 1u);
+    if (instance_id < neo_instance_count(instances)) {
+        if (attr != 0xffffffffu) {
+            let format: u32 = neo_instance_attr_format(instances, attr);
+            let v: float* = (float*)(instances + neo_instance_attr_offset(instances, attr, instance_id));
+            if (format == 1u) {
+                r = make_float3(v[0], v[1], 0.0f);
+            }
+            if (format == 2u || format == 3u) {
+                r = make_float3(v[0], v[1], v[2]);
+            }
+        }
+    }
+    return r;
+}
+
+fn neo_instance_rotation4f(instances: global u8*, instance_id: u32) -> vec4f {
+    let r: vec4f = make_float4(0.0f, 0.0f, 0.0f, 1.0f);
+    let attr: u32 = neo_instance_find_attr(instances, 2u);
+    if (instance_id < neo_instance_count(instances)) {
+        if (attr != 0xffffffffu) {
+            if (neo_instance_attr_format(instances, attr) == 3u) {
+                let v: float* = (float*)(instances + neo_instance_attr_offset(instances, attr, instance_id));
+                r = make_float4(v[0], v[1], v[2], v[3]);
+            }
+        }
+    }
+    return r;
+}
+
+fn neo_instance_scale2f(instances: global u8*, instance_id: u32) -> vec2f {
+    let r: vec2f = make_float2(1.0f, 1.0f);
+    let attr: u32 = neo_instance_find_attr(instances, 3u);
+    if (instance_id < neo_instance_count(instances)) {
+        if (attr != 0xffffffffu) {
+            let format: u32 = neo_instance_attr_format(instances, attr);
+            if (format == 1u || format == 2u || format == 3u) {
+                let v: float* = (float*)(instances + neo_instance_attr_offset(instances, attr, instance_id));
+                r = make_float2(v[0], v[1]);
+            }
+        }
+    }
+    return r;
+}
+
+fn neo_instance_color4u8(instances: global u8*, instance_id: u32) -> u32 {
+    let r: u32 = 0xffffffffu;
+    let attr: u32 = neo_instance_find_attr(instances, 4u);
+    if (instance_id < neo_instance_count(instances)) {
+        if (attr != 0xffffffffu) {
+            if (neo_instance_attr_format(instances, attr) == 4u) {
+                r = ((unsigned int*)(instances + neo_instance_attr_offset(instances, attr, instance_id)))[0];
+            }
+        }
+    }
+    return r;
+}

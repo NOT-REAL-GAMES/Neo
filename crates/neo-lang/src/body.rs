@@ -917,11 +917,20 @@ impl<'a> P<'a> {
 /// Parses a kernel body. `base` is the body's byte offset in the source file, so spans point
 /// into the original source.
 pub fn parse_body(body: &str, base: usize) -> Result<Vec<Stmt>, ParseError> {
+    parse_body_with_structs(body, base, &[])
+}
+
+/// Like [`parse_body`], with struct names declared elsewhere (the prelude) known as types.
+pub fn parse_body_with_structs(
+    body: &str,
+    base: usize,
+    structs: &[String],
+) -> Result<Vec<Stmt>, ParseError> {
     let toks = lex(body, base)?;
     let mut p = P {
         toks,
         i: 0,
-        structs: Vec::new(),
+        structs: structs.to_vec(),
         _src: body,
     };
     let mut out = Vec::new();

@@ -10,7 +10,9 @@
 //! and comparisons yield `bool`. `&&`, `||` and `?:` currently evaluate both sides (a
 //! GPU-style select), so a side that reads memory is read even when C would skip it.
 
-use crate::body::{BinOp, Expr, ExprKind, Stmt, StmtKind, TypeExpr, UnOp, parse_body};
+use crate::body::{
+    BinOp, Expr, ExprKind, Stmt, StmtKind, StructField, TypeExpr, UnOp, parse_body_with_structs,
+};
 use crate::{AddressSpace, Diagnostic, Kernel, ParseError, Span, TypeName};
 use std::collections::HashMap;
 use std::fmt;
@@ -24,6 +26,8 @@ pub enum Ty {
     /// Only as a memory element type: loads zero-extend to u32, stores truncate.
     U8,
     Ptr(Space, Box<Ty>),
+    /// Only as a pointee: a struct from the kernel or the prelude, by index in `Func::structs`.
+    Struct(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -38,6 +42,7 @@ impl Ty {
             Ty::U8 | Ty::Bool => 1,
             Ty::I32 | Ty::U32 | Ty::F32 => 4,
             Ty::Ptr(..) => 8,
+            Ty::Struct(_) => 0,
         }
     }
     pub fn is_int(&self) -> bool {
@@ -61,6 +66,7 @@ impl fmt::Display for Ty {
             Ty::U8 => write!(f, "u8"),
             Ty::Ptr(Space::Global, t) => write!(f, "global {t}*"),
             Ty::Ptr(Space::Shared, t) => write!(f, "shared {t}*"),
+            Ty::Struct(i) => write!(f, "struct#{i}"),
         }
     }
 }
@@ -199,7 +205,8 @@ pub fn lower_kernel(source: &str, kernel: &Kernel) -> Result<Func, ParseError> {
             .find('{')
             .map(|i| i + 1)
             .unwrap_or(0);
-    let stmts = parse_body(&kernel.body, base)?;
+    let prelude = Prelude::load()?;
+    let stmts = parse_body_with_structs(&kernel.body, base, &prelude.struct_names())?;
     let mut params = Vec::new();
     let mut off = 0u32;
     for p in &kernel.params {
@@ -229,7 +236,15 @@ pub fn lower_kernel(source: &str, kernel: &Kernel) -> Result<Func, ParseError> {
         },
         scopes: vec![HashMap::new()],
         out: vec![vec![]],
+        structs: vec![],
+        struct_ids: HashMap::new(),
+        helpers: HashMap::new(),
+        inline_depth: 0,
     };
+    for (name, fields) in &prelude.structs {
+        cx.register_struct(name, fields, kernel.span)?;
+    }
+    cx.helpers = prelude.helpers;
     for (i, p) in cx.f.params.clone().iter().enumerate() {
         let v = cx.def(p.ty.clone(), Op::Param(i as u32));
         cx.scopes[0].insert(p.name.clone(), Binding::Value(v));
@@ -268,32 +283,191 @@ fn param_ty(base: &TypeName, depth: usize, space: Option<AddressSpace>) -> Optio
     }
 }
 
-fn type_of(t: &TypeExpr) -> Option<Ty> {
-    let scalar = match t.base.as_str() {
+fn scalar_named(base: &str) -> Option<Ty> {
+    Some(match base {
         "bool" => Ty::Bool,
         "i32" | "int" | "signed int" => Ty::I32,
         "u32" | "uint" | "unsigned int" | "u8x4_unorm" => Ty::U32,
         "u8" | "unsigned char" => Ty::U8,
         "f32" | "float" => Ty::F32,
         _ => return None,
-    };
-    let mut ty = scalar;
-    for _ in 0..t.pointer_depth {
-        ty = Ty::Ptr(Space::Global, Box::new(ty));
-    }
-    Some(ty)
+    })
 }
 
-#[derive(Clone, Copy)]
+/// `float3`, `vec3f`, `uint4`, ... as (component type, length).
+fn vector_named(base: &str) -> Option<(Ty, u8)> {
+    let (elem, n) = match base {
+        "vec2f" | "float2" => (Ty::F32, 2),
+        "vec3f" | "float3" => (Ty::F32, 3),
+        "vec4f" | "float4" => (Ty::F32, 4),
+        "uint2" => (Ty::U32, 2),
+        "uint3" => (Ty::U32, 3),
+        "uint4" => (Ty::U32, 4),
+        "int2" => (Ty::I32, 2),
+        "int3" => (Ty::I32, 3),
+        "int4" => (Ty::I32, 4),
+        _ => return None,
+    };
+    Some((elem, n))
+}
+
+fn component(name: &str) -> Option<usize> {
+    match name {
+        "x" | "r" => Some(0),
+        "y" | "g" => Some(1),
+        "z" | "b" => Some(2),
+        "w" | "a" => Some(3),
+        _ => None,
+    }
+}
+
+/// A front-end value type: the IR's scalars, plus vectors and structs, which lowering splits
+/// into scalars (vectors) or only reaches through pointers (structs).
+#[derive(Debug, Clone, PartialEq)]
+enum CTy {
+    S(Ty),
+    V(Ty, u8),
+    St(u32),
+}
+
+#[derive(Debug, Clone)]
+struct StructDef {
+    name: String,
+    fields: Vec<(String, CTy, u32)>,
+    size: u32,
+    align: u32,
+}
+
+/// An lowered expression: one scalar, or a vector's components.
+enum RV {
+    S(Val),
+    V(Vec<Val>),
+}
+
+#[derive(Clone)]
 enum Binding {
     Value(Val),
     Var(Var),
+    /// A vector variable, one IR variable per component.
+    Vector(Vec<Var>),
+}
+
+/// A prelude helper, inlined at each call.
+#[derive(Clone)]
+struct Helper {
+    params: Vec<(String, TypeExpr)>,
+    ret: Option<TypeExpr>,
+    body: Vec<Stmt>,
+}
+
+/// The helpers in prelude.neo: struct declarations and `fn` items.
+struct Prelude {
+    structs: Vec<(String, Vec<StructField>)>,
+    helpers: HashMap<String, Helper>,
+}
+
+const PRELUDE: &str = include_str!("prelude.neo");
+
+impl Prelude {
+    fn struct_names(&self) -> Vec<String> {
+        self.structs.iter().map(|(n, _)| n.clone()).collect()
+    }
+
+    fn load() -> Result<Prelude, ParseError> {
+        let src = PRELUDE;
+        let bad = |what: &str, at: usize| err(format!("prelude: {what}"), Span { start: at, end: at });
+        let mut p = Prelude {
+            structs: vec![],
+            helpers: HashMap::new(),
+        };
+        let mut i = 0;
+        loop {
+            // Skip blanks and line comments.
+            loop {
+                let rest = &src[i..];
+                let t = rest.trim_start();
+                i += rest.len() - t.len();
+                if t.starts_with("//") {
+                    i += t.find('\n').unwrap_or(t.len());
+                } else {
+                    break;
+                }
+            }
+            if i >= src.len() {
+                break;
+            }
+            let rest = &src[i..];
+            if rest.starts_with("struct") {
+                let end = rest.find("};").ok_or_else(|| bad("unclosed struct", i))? + 2;
+                for st in parse_body_with_structs(&rest[..end], 0, &[])? {
+                    if let StmtKind::Struct { name, fields } = st.kind {
+                        p.structs.push((name, fields));
+                    }
+                }
+                i += end;
+            } else if let Some(h) = rest.strip_prefix("fn ") {
+                let open = h.find('{').ok_or_else(|| bad("fn without a body", i))?;
+                let mut depth = 0;
+                let mut close = None;
+                for (k, c) in h[open..].char_indices() {
+                    match c {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                close = Some(open + k);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let close = close.ok_or_else(|| bad("unclosed fn body", i))?;
+                let head = &h[..open];
+                let lp = head.find('(').ok_or_else(|| bad("fn without parameters", i))?;
+                let rp = head.rfind(')').ok_or_else(|| bad("fn without `)`", i))?;
+                let name = head[..lp].trim().to_string();
+                let mut params = Vec::new();
+                for part in head[lp + 1..rp].split(',').filter(|s| !s.trim().is_empty()) {
+                    let (n, t) = part.split_once(':').ok_or_else(|| bad("parameter without a type", i))?;
+                    params.push((n.trim().to_string(), helper_type(t)));
+                }
+                let ret = match head[rp + 1..].trim().strip_prefix("->") {
+                    Some(t) if t.trim() != "void" => Some(helper_type(t)),
+                    _ => None,
+                };
+                let body = parse_body_with_structs(&h[open + 1..close], 0, &p.struct_names())?;
+                p.helpers.insert(name, Helper { params, ret, body });
+                i += 3 + close + 1;
+            } else {
+                return Err(bad("expected `struct` or `fn`", i));
+            }
+        }
+        Ok(p)
+    }
+}
+
+/// `global u8*`, `vec3f`, `u32` in a helper signature.
+fn helper_type(t: &str) -> TypeExpr {
+    let mut t = t.trim();
+    for q in ["global ", "shared ", "const "] {
+        t = t.strip_prefix(q).unwrap_or(t).trim();
+    }
+    let depth = t.chars().rev().take_while(|c| *c == '*' || c.is_whitespace()).filter(|c| *c == '*').count();
+    TypeExpr {
+        base: t.trim_end_matches(['*', ' ']).to_string(),
+        pointer_depth: depth,
+    }
 }
 
 struct Cx {
     f: Func,
     scopes: Vec<HashMap<String, Binding>>,
     out: Vec<Vec<Node>>,
+    structs: Vec<StructDef>,
+    struct_ids: HashMap<String, u32>,
+    helpers: HashMap<String, Helper>,
+    inline_depth: u32,
 }
 
 type R<T> = Result<T, ParseError>;
@@ -312,7 +486,7 @@ impl Cx {
         self.f.vals[v.0 as usize].clone()
     }
     fn lookup(&self, name: &str) -> Option<Binding> {
-        self.scopes.iter().rev().find_map(|s| s.get(name).copied())
+        self.scopes.iter().rev().find_map(|s| s.get(name).cloned())
     }
     fn region(&mut self, f: impl FnOnce(&mut Self) -> R<()>) -> R<Vec<Node>> {
         self.out.push(vec![]);
@@ -369,46 +543,182 @@ impl Cx {
         Ok(())
     }
 
+    // ------------------------------------------------------------ types
+
+    fn ctype(&self, t: &TypeExpr) -> Option<CTy> {
+        if t.pointer_depth > 0 {
+            return self.ptr_type(t).map(CTy::S);
+        }
+        if let Some(s) = scalar_named(&t.base) {
+            return Some(CTy::S(s));
+        }
+        if let Some((e, n)) = vector_named(&t.base) {
+            return Some(CTy::V(e, n));
+        }
+        self.struct_ids.get(&t.base).map(|id| CTy::St(*id))
+    }
+
+    /// A scalar or pointer type (what casts and pointer `let`s name).
+    fn ptr_type(&self, t: &TypeExpr) -> Option<Ty> {
+        let mut ty = if let Some(s) = scalar_named(&t.base) {
+            s
+        } else if t.pointer_depth > 0 {
+            Ty::Struct(*self.struct_ids.get(&t.base)?)
+        } else {
+            return None;
+        };
+        for _ in 0..t.pointer_depth {
+            ty = Ty::Ptr(Space::Global, Box::new(ty));
+        }
+        Some(ty)
+    }
+
+    fn layout(&self, t: &CTy) -> (u32, u32) {
+        match t {
+            CTy::S(s) => (s.size(), s.size()),
+            CTy::V(_, 2) => (8, 8),
+            CTy::V(_, 3) => (12, 4),
+            CTy::V(..) => (16, 16),
+            CTy::St(id) => {
+                let s = &self.structs[*id as usize];
+                (s.size, s.align)
+            }
+        }
+    }
+
+    fn size_of(&self, t: &Ty) -> u32 {
+        match t {
+            Ty::Struct(id) => self.structs[*id as usize].size,
+            t => t.size(),
+        }
+    }
+
+    fn register_struct(&mut self, name: &str, fields: &[StructField], span: Span) -> R<()> {
+        let mut out = Vec::new();
+        let (mut off, mut align) = (0u32, 1u32);
+        for fd in fields {
+            let t = self.ctype(&fd.ty).ok_or_else(|| {
+                err(format!("struct `{name}`: field type `{}` not supported", fd.ty.base), span)
+            })?;
+            let (sz, al) = self.layout(&t);
+            off = off.next_multiple_of(al);
+            out.push((fd.name.clone(), t, off));
+            off += sz;
+            align = align.max(al);
+        }
+        let id = self.structs.len() as u32;
+        self.structs.push(StructDef {
+            name: name.to_string(),
+            fields: out,
+            size: off.next_multiple_of(align),
+            align,
+        });
+        self.struct_ids.insert(name.to_string(), id);
+        Ok(())
+    }
+
+    fn field(&self, id: u32, f: &str, span: Span) -> R<(CTy, u32)> {
+        let s = &self.structs[id as usize];
+        s.fields
+            .iter()
+            .find(|(n, ..)| n == f)
+            .map(|(_, t, o)| (t.clone(), *o))
+            .ok_or_else(|| err(format!("struct `{}` has no field `{f}`", s.name), span))
+    }
+
+    // ------------------------------------------------------------ statements
+
+    fn new_var(&mut self, name: String, t: Ty) -> Var {
+        let var = Var(self.f.vars.len() as u32);
+        self.f.vars.push((name, t));
+        var
+    }
+
+    fn bind(&mut self, name: &str, b: Binding) {
+        self.scopes.last_mut().unwrap().insert(name.to_string(), b);
+    }
+
+    /// Declares `name: t`, initialised from `init` (zero when None).
+    fn declare(&mut self, name: &str, t: &CTy, init: Option<RV>, span: Span) -> R<()> {
+        match t {
+            CTy::S(pt @ Ty::Ptr(..)) => {
+                let Some(RV::S(v)) = init else {
+                    return Err(err(format!("pointer `{name}` needs a pointer initial value"), span));
+                };
+                let v = self.assign_conv(v, pt, span)?;
+                let v = if self.ty(v) != *pt {
+                    self.def(pt.clone(), Op::Conv(v))
+                } else {
+                    v
+                };
+                self.bind(name, Binding::Value(v));
+            }
+            CTy::S(t) => {
+                let var = self.new_var(name.to_string(), t.clone());
+                let v = match init {
+                    Some(RV::S(v)) => self.assign_conv(v, t, span)?,
+                    Some(RV::V(_)) => return Err(err(format!("`{name}`: vector assigned to a scalar"), span)),
+                    None => self.zero(t),
+                };
+                self.emit(Node::WriteVar(var, v));
+                self.bind(name, Binding::Var(var));
+            }
+            CTy::V(e, n) => {
+                let comps = match init {
+                    Some(RV::V(c)) if c.len() == *n as usize => Some(c),
+                    Some(_) => {
+                        return Err(err(format!("`{name}` needs a {n}-component vector"), span));
+                    }
+                    None => None,
+                };
+                let mut vars = Vec::new();
+                for i in 0..*n as usize {
+                    let var = self.new_var(format!("{name}.{}", ["x", "y", "z", "w"][i]), e.clone());
+                    let v = match &comps {
+                        Some(c) => self.conv(c[i], e),
+                        None => self.zero(e),
+                    };
+                    self.emit(Node::WriteVar(var, v));
+                    vars.push(var);
+                }
+                self.bind(name, Binding::Vector(vars));
+            }
+            CTy::St(_) => {
+                return Err(err("struct variables are not supported yet; use a struct pointer", span));
+            }
+        }
+        Ok(())
+    }
+
     fn stmt(&mut self, s: &Stmt) -> R<()> {
         match &s.kind {
             StmtKind::Let { name, ty, init } => {
-                let t = type_of(ty)
+                let t = self
+                    .ctype(ty)
                     .ok_or_else(|| err(format!("type `{}` not supported yet", ty.base), s.span))?;
-                let var = Var(self.f.vars.len() as u32);
-                self.f.vars.push((name.clone(), t.clone()));
                 let init = match init {
-                    Some(e) => {
-                        let v = self.rvalue(e)?;
-                        self.assign_conv(v, &t, e.span)?
-                    }
-                    None => self.zero(&t),
+                    Some(e) => Some(self.rv(e)?),
+                    None => None,
                 };
-                self.emit(Node::WriteVar(var, init));
-                self.scopes
-                    .last_mut()
-                    .unwrap()
-                    .insert(name.clone(), Binding::Var(var));
+                self.declare(name, &t, init, s.span)?;
             }
             StmtKind::Assign { lhs, op, rhs } => {
-                let r = self.rvalue(rhs)?;
+                let r = self.rv(rhs)?;
                 let value = match op {
                     None => r,
                     Some(op) => {
-                        let cur = self.rvalue(lhs)?;
-                        self.binary(*op, cur, r, s.span)?
+                        let cur = self.rv(lhs)?;
+                        self.binary_rv(*op, cur, r, s.span)?
                     }
                 };
-                self.store_to(lhs, value)?;
+                self.assign(lhs, value)?;
             }
             StmtKind::Expr(e) => match &e.kind {
-                ExprKind::PreIncDec(..) | ExprKind::PostIncDec(..) => {
-                    self.rvalue(e)?;
-                }
                 ExprKind::Call(name, args) if name == "block_barrier" && args.is_empty() => {
                     self.emit(Node::Barrier)
                 }
                 _ => {
-                    self.rvalue(e)?;
+                    self.rv(e)?;
                 }
             },
             StmtKind::If { cond, then, els } => {
@@ -438,8 +748,11 @@ impl Cx {
             }
             StmtKind::Break => self.emit(Node::Break),
             StmtKind::Continue => self.emit(Node::Continue),
-            StmtKind::Return(None) => self.emit(Node::Return),
-            StmtKind::Return(Some(e)) => return Err(err("kernels cannot return a value", e.span)),
+            StmtKind::Return(None) if self.inline_depth == 0 => self.emit(Node::Return),
+            StmtKind::Return(_) if self.inline_depth > 0 => {
+                return Err(err("a helper's only `return` must be its last statement", s.span));
+            }
+            StmtKind::Return(_) => return Err(err("kernels cannot return a value", s.span)),
             StmtKind::Block(b) => {
                 let nodes = self.region(|cx| cx.stmts(b))?;
                 self.out.last_mut().unwrap().extend(nodes);
@@ -450,9 +763,7 @@ impl Cx {
             StmtKind::LocalArray { .. } => {
                 return Err(err("local arrays are not supported by the IR yet", s.span));
             }
-            StmtKind::Struct { .. } => {
-                return Err(err("structs are not supported by the IR yet", s.span));
-            }
+            StmtKind::Struct { name, fields } => self.register_struct(name, fields, s.span)?,
         }
         Ok(())
     }
@@ -490,6 +801,37 @@ impl Cx {
         }
     }
 
+    fn assign(&mut self, lhs: &Expr, value: RV) -> R<()> {
+        let comps = match value {
+            RV::S(v) => return self.store_to(lhs, v),
+            RV::V(c) => c,
+        };
+        if let ExprKind::Ident(n) = &lhs.kind {
+            if let Some(Binding::Vector(vars)) = self.lookup(n) {
+                if vars.len() != comps.len() {
+                    return Err(err("vector length mismatch", lhs.span));
+                }
+                for (var, c) in vars.iter().zip(comps) {
+                    let t = self.f.vars[var.0 as usize].1.clone();
+                    let c = self.conv(c, &t);
+                    self.emit(Node::WriteVar(*var, c));
+                }
+                return Ok(());
+            }
+        }
+        match self.place(lhs)? {
+            Some((p, CTy::V(e, n))) if n as usize == comps.len() => {
+                for (i, c) in comps.into_iter().enumerate() {
+                    let q = self.ptr_at(p, 4 * i as u32, &CTy::S(e.clone()));
+                    let c = self.conv(c, &e);
+                    self.emit(Node::Store { ptr: q, val: c });
+                }
+                Ok(())
+            }
+            _ => Err(err("a vector is assigned to something that is not a vector", lhs.span)),
+        }
+    }
+
     fn store_to(&mut self, lhs: &Expr, value: Val) -> R<()> {
         match &lhs.kind {
             ExprKind::Ident(n) => match self.lookup(n) {
@@ -500,14 +842,33 @@ impl Cx {
                     Ok(())
                 }
                 Some(Binding::Value(_)) => Err(err(
-                    format!("`{n}` is a parameter and cannot be assigned"),
+                    format!("`{n}` is a parameter or pointer and cannot be assigned"),
                     lhs.span,
                 )),
+                Some(Binding::Vector(_)) => {
+                    Err(err(format!("`{n}` is a vector; assign a vector"), lhs.span))
+                }
                 None => Err(err(format!("unknown name `{n}`"), lhs.span)),
             },
-            ExprKind::Index(..) | ExprKind::Unary(UnOp::Deref, _) => {
-                let ptr = self.address(lhs)?;
-                let elem = self.ty(ptr).pointee().unwrap().clone();
+            ExprKind::Field(b, f) if matches!(&b.kind, ExprKind::Ident(n) if matches!(self.lookup(n), Some(Binding::Vector(_)))) =>
+            {
+                let ExprKind::Ident(n) = &b.kind else { unreachable!() };
+                let Some(Binding::Vector(vars)) = self.lookup(n) else { unreachable!() };
+                let i = component(f)
+                    .filter(|i| *i < vars.len())
+                    .ok_or_else(|| err(format!("`{n}` has no component `{f}`"), lhs.span))?;
+                let t = self.f.vars[vars[i].0 as usize].1.clone();
+                let v = self.assign_conv(value, &t, lhs.span)?;
+                self.emit(Node::WriteVar(vars[i], v));
+                Ok(())
+            }
+            ExprKind::Index(..) | ExprKind::Unary(UnOp::Deref, _) | ExprKind::Field(..) | ExprKind::Arrow(..) => {
+                let (ptr, t) = self
+                    .place(lhs)?
+                    .ok_or_else(|| err("not an assignable expression", lhs.span))?;
+                let CTy::S(elem) = t else {
+                    return Err(err("a scalar is assigned to a vector or struct", lhs.span));
+                };
                 let v = self.assign_conv(
                     value,
                     if elem == Ty::U8 { &Ty::U32 } else { &elem },
@@ -538,10 +899,11 @@ impl Cx {
                     return Err(err("index must be an integer", e.span));
                 }
                 let i = self.conv(i, &Ty::U32);
-                let off = if elem.size() == 1 {
+                let size = self.size_of(&elem);
+                let off = if size == 1 {
                     i
                 } else {
-                    let sz = self.konst(Ty::U32, elem.size());
+                    let sz = self.konst(Ty::U32, size);
                     self.def(Ty::U32, Op::Bin(Bin::Mul, i, sz))
                 };
                 let t = self.ty(p);
@@ -558,6 +920,82 @@ impl Cx {
         }
     }
 
+    /// `p + off` bytes, typed as a pointer to `t`'s scalar (or struct).
+    fn ptr_at(&mut self, p: Val, off: u32, t: &CTy) -> Val {
+        let Ty::Ptr(space, _) = self.ty(p) else { unreachable!() };
+        let elem = match t {
+            CTy::S(s) | CTy::V(s, _) => s.clone(),
+            CTy::St(id) => Ty::Struct(*id),
+        };
+        let o = self.konst(Ty::U32, off);
+        self.def(Ty::Ptr(space, Box::new(elem)), Op::PtrAdd(p, o))
+    }
+
+    /// The memory an lvalue names, for `p[i]`, `*p`, `p->f` and `.f` on those. None when `e`
+    /// is not in memory (a variable or a temporary); `e` is then not evaluated.
+    fn place(&mut self, e: &Expr) -> R<Option<(Val, CTy)>> {
+        match &e.kind {
+            ExprKind::Arrow(p, f) => {
+                let pv = self.rvalue(p)?;
+                let id = match self.ty(pv) {
+                    Ty::Ptr(_, inner) => match *inner {
+                        Ty::Struct(id) => id,
+                        _ => return Err(err("`->` on a pointer to a non-struct", e.span)),
+                    },
+                    _ => return Err(err("`->` on a non-pointer", e.span)),
+                };
+                let (t, off) = self.field(id, f, e.span)?;
+                let q = self.ptr_at(pv, off, &t);
+                Ok(Some((q, t)))
+            }
+            ExprKind::Field(b, f) => {
+                let Some((bp, bt)) = self.place(b)? else {
+                    return Ok(None);
+                };
+                match bt {
+                    CTy::St(id) => {
+                        let (t, off) = self.field(id, f, e.span)?;
+                        let q = self.ptr_at(bp, off, &t);
+                        Ok(Some((q, t)))
+                    }
+                    CTy::V(el, n) => {
+                        let i = component(f)
+                            .filter(|i| *i < n as usize)
+                            .ok_or_else(|| err(format!("no component `{f}`"), e.span))?;
+                        let t = CTy::S(el);
+                        let q = self.ptr_at(bp, 4 * i as u32, &t);
+                        Ok(Some((q, t)))
+                    }
+                    CTy::S(_) => Err(err(format!("no field `{f}` on a scalar"), e.span)),
+                }
+            }
+            ExprKind::Index(..) | ExprKind::Unary(UnOp::Deref, _) => {
+                let p = self.address(e)?;
+                let t = match self.ty(p).pointee().unwrap() {
+                    Ty::Struct(id) => CTy::St(*id),
+                    t => CTy::S(t.clone()),
+                };
+                Ok(Some((p, t)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn read_place(&mut self, p: Val, t: &CTy, span: Span) -> R<RV> {
+        match t {
+            CTy::S(_) => Ok(RV::S(self.load(p)?)),
+            CTy::V(e, n) => {
+                let mut c = Vec::new();
+                for i in 0..*n as u32 {
+                    let q = self.ptr_at(p, 4 * i, &CTy::S(e.clone()));
+                    c.push(self.load(q)?);
+                }
+                Ok(RV::V(c))
+            }
+            CTy::St(_) => Err(err("struct values are not supported yet; read a field", span)),
+        }
+    }
+
     fn binary(&mut self, op: BinOp, a: Val, b: Val, span: Span) -> R<Val> {
         let (ta, tb) = (self.ty(a), self.ty(b));
         if let (Ty::Ptr(..), BinOp::Add | BinOp::Sub) = (&ta, op) {
@@ -566,8 +1004,13 @@ impl Cx {
             if op == BinOp::Sub {
                 i = self.def(Ty::U32, Op::Un(Un::Neg, i));
             }
-            let sz = self.konst(Ty::U32, elem.size());
-            let off = self.def(Ty::U32, Op::Bin(Bin::Mul, i, sz));
+            let size = self.size_of(&elem);
+            let off = if size == 1 {
+                i
+            } else {
+                let sz = self.konst(Ty::U32, size);
+                self.def(Ty::U32, Op::Bin(Bin::Mul, i, sz))
+            };
             return Ok(self.def(ta, Op::PtrAdd(a, off)));
         }
         if matches!(ta, Ty::Ptr(..)) || matches!(tb, Ty::Ptr(..)) {
@@ -630,7 +1073,139 @@ impl Cx {
         }
     }
 
+    /// Binary operator on scalars, or component-wise on vectors (a scalar side is broadcast).
+    fn binary_rv(&mut self, op: BinOp, a: RV, b: RV, span: Span) -> R<RV> {
+        let (a, b) = match (a, b) {
+            (RV::S(a), RV::S(b)) => return Ok(RV::S(self.binary(op, a, b, span)?)),
+            (RV::V(a), RV::V(b)) if a.len() == b.len() => (a, b),
+            (RV::V(a), RV::S(b)) => {
+                let n = a.len();
+                (a, vec![b; n])
+            }
+            (RV::S(a), RV::V(b)) => (vec![a; b.len()], b),
+            _ => return Err(err("vector length mismatch", span)),
+        };
+        if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) {
+            return Err(err("only + - * / work on vectors", span));
+        }
+        let mut c = Vec::new();
+        for (x, y) in a.into_iter().zip(b) {
+            c.push(self.binary(op, x, y, span)?);
+        }
+        Ok(RV::V(c))
+    }
+
+    fn neg(&mut self, v: Val) -> Val {
+        let t = match self.ty(v) {
+            Ty::F32 => Ty::F32,
+            Ty::U32 => Ty::U32,
+            _ => Ty::I32,
+        };
+        let v = self.conv(v, &t);
+        self.def(t, Op::Un(Un::Neg, v))
+    }
+
     fn rvalue(&mut self, e: &Expr) -> R<Val> {
+        match self.rv(e)? {
+            RV::S(v) => Ok(v),
+            RV::V(_) => Err(err("a vector is used where a scalar is expected", e.span)),
+        }
+    }
+
+    fn rv(&mut self, e: &Expr) -> R<RV> {
+        match &e.kind {
+            ExprKind::Ident(n) => match self.lookup(n) {
+                Some(Binding::Value(v)) => Ok(RV::S(v)),
+                Some(Binding::Var(var)) => {
+                    let t = self.f.vars[var.0 as usize].1.clone();
+                    Ok(RV::S(self.def(t, Op::ReadVar(var))))
+                }
+                Some(Binding::Vector(vars)) => {
+                    let mut c = Vec::new();
+                    for var in vars {
+                        let t = self.f.vars[var.0 as usize].1.clone();
+                        c.push(self.def(t, Op::ReadVar(var)));
+                    }
+                    Ok(RV::V(c))
+                }
+                None => Err(err(format!("unknown name `{n}`"), e.span)),
+            },
+            ExprKind::Binary(op, a, b) => {
+                let (a, b) = (self.rv(a)?, self.rv(b)?);
+                self.binary_rv(*op, a, b, e.span)
+            }
+            ExprKind::Unary(UnOp::Plus, a) => self.rv(a),
+            ExprKind::Unary(UnOp::Neg, a) => match self.rv(a)? {
+                RV::S(v) => Ok(RV::S(self.neg(v))),
+                RV::V(c) => Ok(RV::V(c.into_iter().map(|v| self.neg(v)).collect())),
+            },
+            ExprKind::Ternary(c, a, b) => {
+                let c = self.rvalue(c)?;
+                let c = self.conv(c, &Ty::Bool);
+                match (self.rv(a)?, self.rv(b)?) {
+                    (RV::S(a), RV::S(b)) => {
+                        let t = self.common(&self.ty(a), &self.ty(b));
+                        let (a, b) = (self.conv(a, &t), self.conv(b, &t));
+                        Ok(RV::S(self.def(t, Op::Select(c, a, b))))
+                    }
+                    (RV::V(a), RV::V(b)) if a.len() == b.len() => {
+                        let mut out = Vec::new();
+                        for (x, y) in a.into_iter().zip(b) {
+                            let t = self.common(&self.ty(x), &self.ty(y));
+                            let (x, y) = (self.conv(x, &t), self.conv(y, &t));
+                            out.push(self.def(t, Op::Select(c, x, y)));
+                        }
+                        Ok(RV::V(out))
+                    }
+                    _ => Err(err("`?:` sides must both be scalars or same-length vectors", e.span)),
+                }
+            }
+            ExprKind::Field(..) | ExprKind::Arrow(..) => self.member(e),
+            ExprKind::Call(name, args) => self.call(name, args, e.span),
+            _ => Ok(RV::S(self.scalar(e)?)),
+        }
+    }
+
+    fn member(&mut self, e: &Expr) -> R<RV> {
+        if let ExprKind::Field(base, f) = &e.kind {
+            if let ExprKind::Call(name, args) = &base.kind {
+                let b = match name.as_str() {
+                    "thread_id" => Some(Builtin::ThreadId),
+                    "block_id" => Some(Builtin::BlockId),
+                    "block_dim" => Some(Builtin::BlockDim),
+                    "grid_dim" => Some(Builtin::GridDim),
+                    _ => None,
+                };
+                if let (Some(b), true) = (b, args.is_empty()) {
+                    let axis = match f.as_str() {
+                        "x" => 0,
+                        "y" => 1,
+                        "z" => 2,
+                        _ => return Err(err(format!("`{name}()` has no field `{f}`"), e.span)),
+                    };
+                    return Ok(RV::S(self.def(Ty::U32, Op::Builtin(b, axis))));
+                }
+            }
+        }
+        if let Some((p, t)) = self.place(e)? {
+            return self.read_place(p, &t, e.span);
+        }
+        let ExprKind::Field(base, f) = &e.kind else {
+            unreachable!("`->` always names memory")
+        };
+        match self.rv(base)? {
+            RV::V(c) => {
+                let i = component(f)
+                    .filter(|i| *i < c.len())
+                    .ok_or_else(|| err(format!("no component `{f}`"), e.span))?;
+                Ok(RV::S(c[i]))
+            }
+            RV::S(_) => Err(err(format!("no field `{f}` on a scalar"), e.span)),
+        }
+    }
+
+    /// Scalar-only expression kinds.
+    fn scalar(&mut self, e: &Expr) -> R<Val> {
         match &e.kind {
             ExprKind::Int(v, suffix) => {
                 let unsigned = suffix.contains('u') || *v > i32::MAX as u64;
@@ -641,26 +1216,7 @@ impl Cx {
             }
             ExprKind::Float(f) => Ok(self.konst(Ty::F32, (*f as f32).to_bits())),
             ExprKind::Bool(b) => Ok(self.konst(Ty::Bool, *b as u32)),
-            ExprKind::Ident(n) => match self.lookup(n) {
-                Some(Binding::Value(v)) => Ok(v),
-                Some(Binding::Var(var)) => {
-                    let t = self.f.vars[var.0 as usize].1.clone();
-                    Ok(self.def(t, Op::ReadVar(var)))
-                }
-                None => Err(err(format!("unknown name `{n}`"), e.span)),
-            },
             ExprKind::Unary(op, a) => match op {
-                UnOp::Plus => self.rvalue(a),
-                UnOp::Neg => {
-                    let v = self.rvalue(a)?;
-                    let t = match self.ty(v) {
-                        Ty::F32 => Ty::F32,
-                        Ty::U32 => Ty::U32,
-                        _ => Ty::I32,
-                    };
-                    let v = self.conv(v, &t);
-                    Ok(self.def(t, Op::Un(Un::Neg, v)))
-                }
                 UnOp::Not => {
                     let v = self.rvalue(a)?;
                     let v = self.conv(v, &Ty::Bool);
@@ -684,25 +1240,17 @@ impl Cx {
                     self.load(p)
                 }
                 UnOp::AddrOf => Err(err("`&` is only supported as an atomic's argument", e.span)),
+                UnOp::Plus | UnOp::Neg => unreachable!(),
             },
-            ExprKind::Binary(op, a, b) => {
-                let (a, b) = (self.rvalue(a)?, self.rvalue(b)?);
-                self.binary(*op, a, b, e.span)
-            }
-            ExprKind::Ternary(c, a, b) => {
-                let c = self.rvalue(c)?;
-                let c = self.conv(c, &Ty::Bool);
-                let (a, b) = (self.rvalue(a)?, self.rvalue(b)?);
-                let t = self.common(&self.ty(a), &self.ty(b));
-                let (a, b) = (self.conv(a, &t), self.conv(b, &t));
-                Ok(self.def(t, Op::Select(c, a, b)))
-            }
             ExprKind::Index(..) => {
                 let p = self.address(e)?;
+                if let Some(Ty::Struct(_)) = self.ty(p).pointee() {
+                    return Err(err("struct values are not supported yet; read a field", e.span));
+                }
                 self.load(p)
             }
             ExprKind::Cast(t, a) => {
-                let to = type_of(t).ok_or_else(|| {
+                let to = self.ptr_type(t).ok_or_else(|| {
                     err(format!("cast to `{}` not supported yet", t.base), e.span)
                 })?;
                 let v = self.rvalue(a)?;
@@ -722,29 +1270,6 @@ impl Cx {
                     _ => Ok(self.conv(v, &to)),
                 }
             }
-            ExprKind::Call(name, args) => self.call(name, args, e.span),
-            ExprKind::Field(base, f) => {
-                if let ExprKind::Call(name, args) = &base.kind {
-                    let b = match name.as_str() {
-                        "thread_id" => Some(Builtin::ThreadId),
-                        "block_id" => Some(Builtin::BlockId),
-                        "block_dim" => Some(Builtin::BlockDim),
-                        "grid_dim" => Some(Builtin::GridDim),
-                        _ => None,
-                    };
-                    if let (Some(b), true) = (b, args.is_empty()) {
-                        let axis = match f.as_str() {
-                            "x" => 0,
-                            "y" => 1,
-                            "z" => 2,
-                            _ => return Err(err(format!("`{name}()` has no field `{f}`"), e.span)),
-                        };
-                        return Ok(self.def(Ty::U32, Op::Builtin(b, axis)));
-                    }
-                }
-                Err(err("field access is not supported by the IR yet", e.span))
-            }
-            ExprKind::Arrow(..) => Err(err("`->` is not supported by the IR yet", e.span)),
             ExprKind::PreIncDec(inc, a) | ExprKind::PostIncDec(inc, a) => {
                 let old = self.rvalue(a)?;
                 let t = self.ty(old);
@@ -757,6 +1282,7 @@ impl Cx {
                     old
                 })
             }
+            _ => unreachable!("handled by rv"),
         }
     }
 
@@ -766,7 +1292,81 @@ impl Cx {
         Ok(self.def(t, Op::Load(p)))
     }
 
-    fn call(&mut self, name: &str, args: &[Expr], span: Span) -> R<Val> {
+    /// Inlines prelude helper `h` with argument values `args`.
+    fn inline(&mut self, name: &str, args: &[Expr], span: Span) -> R<RV> {
+        let h = self.helpers[name].clone();
+        if args.len() != h.params.len() {
+            return Err(err(format!("`{name}` takes {} argument(s)", h.params.len()), span));
+        }
+        let mut vals = Vec::new();
+        for a in args {
+            vals.push(self.rv(a)?);
+        }
+        if self.inline_depth > 16 {
+            return Err(err(format!("`{name}`: helpers nest too deeply"), span));
+        }
+        // A helper sees only its own parameters, not the caller's names.
+        let saved = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
+        self.inline_depth += 1;
+        let r = self.inline_body(name, &h, vals, span);
+        self.inline_depth -= 1;
+        self.scopes = saved;
+        r
+    }
+
+    fn inline_body(&mut self, name: &str, h: &Helper, vals: Vec<RV>, span: Span) -> R<RV> {
+        for ((pname, pty), v) in h.params.iter().zip(vals) {
+            let t = self
+                .ctype(pty)
+                .ok_or_else(|| err(format!("`{name}`: parameter type `{}`", pty.base), span))?;
+            self.declare(pname, &t, Some(v), span)?;
+        }
+        let (last, rest) = match h.body.split_last() {
+            Some((l, r)) if matches!(l.kind, StmtKind::Return(_)) => (Some(l), r),
+            _ => (None, &h.body[..]),
+        };
+        self.stmts(rest)?;
+        let ret = match (last.map(|l| &l.kind), &h.ret) {
+            (Some(StmtKind::Return(Some(e))), Some(rt)) => {
+                let v = self.rv(e)?;
+                let t = self
+                    .ctype(rt)
+                    .ok_or_else(|| err(format!("`{name}`: return type `{}`", rt.base), span))?;
+                match (v, &t) {
+                    (RV::S(v), CTy::S(t)) => RV::S(self.assign_conv(v, t, span)?),
+                    (RV::V(c), CTy::V(el, n)) if c.len() == *n as usize => {
+                        RV::V(c.into_iter().map(|x| self.conv(x, el)).collect())
+                    }
+                    _ => return Err(err(format!("`{name}` returns the wrong kind of value"), span)),
+                }
+            }
+            (None | Some(StmtKind::Return(None)), None) => RV::S(self.konst(Ty::U32, 0)),
+            _ => return Err(err(format!("`{name}`: return value does not match its signature"), span)),
+        };
+        Ok(ret)
+    }
+
+    fn call(&mut self, name: &str, args: &[Expr], span: Span) -> R<RV> {
+        if self.helpers.contains_key(name) {
+            return self.inline(name, args, span);
+        }
+        let ctor = name.strip_prefix("make_").unwrap_or(name);
+        if let Some((el, n)) = vector_named(ctor) {
+            let mut comps = Vec::new();
+            for a in args {
+                match self.rv(a)? {
+                    RV::S(v) => comps.push(v),
+                    RV::V(c) => comps.extend(c),
+                }
+            }
+            if comps.len() == 1 {
+                comps = vec![comps[0]; n as usize];
+            }
+            if comps.len() != n as usize {
+                return Err(err(format!("`{name}` needs {n} components"), span));
+            }
+            return Ok(RV::V(comps.into_iter().map(|v| self.conv(v, &el)).collect()));
+        }
         let mut vals = Vec::new();
         for a in args {
             vals.push(self.rvalue(a)?);
@@ -782,15 +1382,15 @@ impl Cx {
             arity(1)?;
             Ok(cx.conv(vals[0], &t))
         };
-        match name {
-            "as_f32" => conv_to(self, Ty::F32),
-            "as_i32" => conv_to(self, Ty::I32),
-            "as_u32" => conv_to(self, Ty::U32),
+        let v = match name {
+            "as_f32" => conv_to(self, Ty::F32)?,
+            "as_i32" => conv_to(self, Ty::I32)?,
+            "as_u32" => conv_to(self, Ty::U32)?,
             "as_u8" => {
                 arity(1)?;
                 let u = self.conv(vals[0], &Ty::U32);
                 let m = self.konst(Ty::U32, 0xFF);
-                Ok(self.def(Ty::U32, Op::Bin(Bin::And, u, m)))
+                self.def(Ty::U32, Op::Bin(Bin::And, u, m))
             }
             "fminf" | "fmaxf" | "min" | "max" => {
                 arity(2)?;
@@ -805,7 +1405,7 @@ impl Cx {
                 } else {
                     Bin::Max
                 };
-                Ok(self.def(t, Op::Bin(k, a, b)))
+                self.def(t, Op::Bin(k, a, b))
             }
             "fabsf" | "floorf" | "ceilf" | "truncf" | "sqrtf" | "rsqrtf" | "sinf" | "cosf" => {
                 arity(1)?;
@@ -820,15 +1420,19 @@ impl Cx {
                     "sinf" => Math::Sin,
                     _ => Math::Cos,
                 };
-                Ok(self.def(Ty::F32, Op::Math(m, a)))
+                self.def(Ty::F32, Op::Math(m, a))
             }
-            _ => Err(err(
-                format!("call to `{name}` is not supported by the IR yet"),
-                span,
-            )),
-        }
+            _ => {
+                return Err(err(
+                    format!("call to `{name}` is not supported by the IR yet"),
+                    span,
+                ));
+            }
+        };
+        Ok(RV::S(v))
     }
 }
+
 
 // ---------------------------------------------------------------- printing
 

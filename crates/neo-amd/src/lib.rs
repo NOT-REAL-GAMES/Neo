@@ -9,6 +9,7 @@ pub mod isel;
 pub mod kernel;
 pub mod llvm;
 pub mod oracle;
+pub mod stress;
 
 /// GFX10 opcode numbers, generated from LLVM 21 by tools/gen_ops.py.
 pub(crate) mod ops;

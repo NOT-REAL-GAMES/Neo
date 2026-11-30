@@ -18,6 +18,7 @@ fn lty(t: &Ty) -> &'static str {
         Ty::U8 => "i8",
         Ty::F32 => "float",
         Ty::Ptr(..) => "ptr addrspace(1)",
+        Ty::Struct(_) => unreachable!("structs are only pointees"),
     }
 }
 
@@ -303,14 +304,8 @@ impl Gen<'_> {
                     Math::Sqrt => "sqrt",
                     Math::Sin => "sin",
                     Math::Cos => "cos",
-                    Math::Rsqrt => {
-                        self.intrinsic("declare float @llvm.sqrt.f32(float)");
-                        let t = self.t();
-                        self.line(format!("{t} = call float @llvm.sqrt.f32(float {x})"));
-                        self.line(format!("{name} = fdiv float 1.0, {t}"));
-                        self.names.insert(v, name);
-                        return;
-                    }
+                    // CUDA's rsqrtf is the hardware approximation; so is v_rsq_f32.
+                    Math::Rsqrt => "amdgcn.rsq",
                 };
                 self.intrinsic(&format!("declare float @llvm.{f}.f32(float)"));
                 self.line(format!("{name} = call float @llvm.{f}.f32(float {x})"));

@@ -445,10 +445,11 @@ impl Sel<'_> {
                     Math::Abs => {
                         self.valu2("v_and_b32", &Loc::Imm(0x7FFF_FFFF, false), &la, true)?
                     }
-                    Math::Floor | Math::Ceil | Math::Trunc => {
+                    Math::Floor | Math::Ceil | Math::Trunc | Math::Rsqrt => {
                         let name = match m {
                             Math::Floor => "v_floor_f32",
                             Math::Ceil => "v_ceil_f32",
+                            Math::Rsqrt => "v_rsq_f32",
                             _ => "v_trunc_f32",
                         };
                         let s = self.mo(&la)?;
