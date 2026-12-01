@@ -37,6 +37,8 @@ enum MO {
 enum MI {
     Sop2(&'static str, MO, MO, MO),
     Sop1(&'static str, MO, MO),
+    /// s_cmp_*: sets SCC only; must sit right before the branch that reads it.
+    Scmp(&'static str, MO, MO),
     Smem(&'static str, VR, u32),
     /// Scalar load from a buffer: name, sdst, base pair, SGPR offset (or none), imm offset
     Sload(&'static str, VR, VR, Option<VR>, u32),
@@ -76,6 +78,7 @@ impl MI {
         match self {
             MI::Sop2(_, d, a, b) | MI::Vop2(_, d, a, b) => (rs(&[*d]), rs(&[*a, *b])),
             MI::Sop1(_, d, a) | MI::Vop1(_, d, a) => (rs(&[*d]), rs(&[*a])),
+            MI::Scmp(_, a, b) => (vec![], rs(&[*a, *b])),
             MI::Smem(_, d, _) => (vec![*d], vec![]),
             MI::Sload(_, d, b, o, _) => (vec![*d], [Some(*b), *o].into_iter().flatten().collect()),
             MI::Vop3(_, d, s, _) => (rs(&[*d]), rs(s)),
@@ -149,6 +152,9 @@ struct Sel<'f> {
     var_regs: HashSet<VR>,
     /// Keep every variable in VGPRs (the fallback when SGPRs run out).
     no_svars: bool,
+    /// A uniform integer compare whose only use is the `if` right after it: emitted there as
+    /// s_cmp + s_cbranch_scc instead of a lane mask.
+    fused: Option<(Val, &'static str, Cmp, Val, Val)>,
 }
 
 type R<T> = Result<T, String>;
@@ -184,6 +190,7 @@ fn compile_with(f: &Func, target: Target, no_svars: bool) -> R<Kernel> {
         direct: HashSet::new(),
         var_regs: HashSet::new(),
         no_svars,
+        fused: None,
         f,
         mi: vec![],
         vrs: vec![],
@@ -1217,7 +1224,34 @@ impl Sel<'_> {
     // ---------------------------------------------------------------- control flow
 
     fn nodes(&mut self, nodes: &[Node]) -> R<()> {
-        for n in nodes {
+        for (i, n) in nodes.iter().enumerate() {
+            if let (Node::Def(v, Op::Cmp(k, a, b)), Some(Node::If { cond, .. })) = (n, nodes.get(i + 1))
+                && cond == v
+                && self.uses.get(v).copied() == Some(1)
+                && self.uni.val(*v)
+                && matches!(self.f.ty(*a), Ty::I32 | Ty::U32)
+                && std::env::var_os("NEO_NO_FUSE").is_none()
+            {
+                let (la, lb) = (self.get(*a), self.get(*b));
+                if !la.is_vgpr() && !lb.is_vgpr() && !matches!(la, Loc::Imm(..)) {
+                    let signed = *self.f.ty(*a) == Ty::I32 && !matches!(k, Cmp::Eq | Cmp::Ne);
+                    let name = leak(format!(
+                        "s_cmp_{}_{}",
+                        match k {
+                            Cmp::Eq => "eq",
+                            Cmp::Ne => "lg",
+                            Cmp::Lt => "lt",
+                            Cmp::Le => "le",
+                            Cmp::Gt => "gt",
+                            Cmp::Ge => "ge",
+                        },
+                        if signed { "i32" } else { "u32" }
+                    ));
+                    self.fused = Some((*v, name, *k, *a, *b));
+                    self.loc.insert(*v, Loc::Imm(0, false)); // placeholder, read only by the `if`
+                    continue;
+                }
+            }
             self.node(n)?;
         }
         Ok(())
@@ -1320,6 +1354,28 @@ impl Sel<'_> {
                     let s = self.mo(&l)?;
                     self.mi.push(MI::Vop1("v_mov_b32", MO::R(r), s));
                 }
+            }
+            Node::If { cond, then, els } if self.fused.is_some_and(|f| f.0 == *cond) => {
+                let (_, name, k, a, b) = self.fused.take().unwrap();
+                let (la, lb) = (self.get(a), self.get(b));
+                if !self.masks_leave(then) && !self.masks_leave(els) {
+                    let (ma, mb) = (self.mo(&la)?, self.mo(&lb)?);
+                    let (l_else, l_end) = (self.label(), self.label());
+                    self.mi.push(MI::Scmp(name, ma, mb));
+                    self.mi.push(MI::Branch("s_cbranch_scc0", l_else));
+                    self.nodes(then)?;
+                    if !els.is_empty() {
+                        self.mi.push(MI::Branch("s_branch", l_end));
+                    }
+                    self.mi.push(MI::Bind(l_else));
+                    self.nodes(els)?;
+                    self.mi.push(MI::Bind(l_end));
+                    return Ok(());
+                }
+                let t = self.f.ty(a).clone();
+                let m = self.cmp(k, &t, &la, &lb)?;
+                self.loc.insert(*cond, m);
+                return self.node(n);
             }
             Node::If { cond, then, els } => {
                 let c = self.get(*cond);
@@ -1494,6 +1550,7 @@ fn operands_mut(m: &mut MI) -> Vec<&mut MO> {
     match m {
         MI::Sop2(_, d, a, b) | MI::Vop2(_, d, a, b) => vec![d, a, b],
         MI::Sop1(_, d, a) | MI::Vop1(_, d, a) => vec![d, a],
+        MI::Scmp(_, a, b) => vec![a, b],
         MI::Vop3(_, d, s, _) => std::iter::once(d).chain(s.iter_mut()).collect(),
         MI::Vop3b(_, d, sd, s) => [d, sd].into_iter().chain(s.iter_mut()).collect(),
         MI::Gload(_, d, a, ..) => vec![d, a],
@@ -1849,6 +1906,7 @@ fn emit(mi: &[MI], assign: &[u32], vrs: &[(Cls, u8)], labels: u32) -> R<Vec<u32>
         match m {
             MI::Sop2(n, d, x, y) => a.sop2(n, p.op(d), p.op(x), p.op(y)),
             MI::Sop1(n, d, x) => a.sop1(n, p.op(d), p.op(x)),
+            MI::Scmp(n, x, y) => a.sopc(n, p.op(x), p.op(y)),
             MI::Smem(n, d, off) => a.smem(n, assign[d.0 as usize], 0, *off),
             MI::Sload(n, d, b, o, off) => a.smem_soff(
                 n,
