@@ -29,6 +29,8 @@ enum Cls {
 enum MO {
     R(VR),
     P(Opnd),
+    /// Dword `.1` of a multi-dword virtual register (a merged load's result).
+    Sub(VR, u8),
 }
 
 #[derive(Clone, Debug)]
@@ -67,7 +69,7 @@ impl MI {
     /// (defs, uses) virtual registers.
     fn regs(&self) -> (Vec<VR>, Vec<VR>) {
         let r = |m: &MO| match m {
-            MO::R(v) => Some(*v),
+            MO::R(v) | MO::Sub(v, _) => Some(*v),
             MO::P(_) => None,
         };
         let rs = |ms: &[MO]| ms.iter().filter_map(r).collect::<Vec<_>>();
@@ -102,7 +104,8 @@ enum Loc {
     /// A wave32 lane mask in an SGPR.
     Mask(VR),
     /// A global pointer: SGPR pair base + 32-bit byte offset.
-    Ptr(VR, Box<Loc>),
+    /// (the offset is a value plus a constant, kept apart so it can go in the instruction)
+    Ptr(VR, Box<Loc>, u32),
     /// A workgroup-shared (LDS) pointer: 32-bit byte address.
     Lds(Box<Loc>),
 }
@@ -214,7 +217,8 @@ fn compile_with(f: &Func, target: Target, no_svars: bool) -> R<Kernel> {
     s.nodes(&f.body)?;
     s.mi.push(MI::Bind(end));
     s.mi.push(MI::End);
-    let mi = insert_waits(hoist_scalar_loads(s.mi));
+    let mi = merge_loads(s.mi, &mut s.vrs);
+    let mi = insert_waits(hoist_scalar_loads(mi));
     let (assign, vgprs, sgprs) = allocate(&mi, &s.vrs)?;
     let mut code = emit(&mi, &assign, &s.vrs, s.next_label)?;
     let mut vgprs = vgprs;
@@ -402,7 +406,7 @@ impl Sel<'_> {
         for i in order {
             let m = srcs[i];
             let on_bus = match m {
-                MO::R(r) => self.vrs[r.0 as usize].0 == Cls::S,
+                MO::R(r) | MO::Sub(r, _) => self.vrs[r.0 as usize].0 == Cls::S,
                 MO::P(V(_)) => false,
                 MO::P(p) => {
                     p.src().0 > 255
@@ -483,6 +487,7 @@ impl Sel<'_> {
                     Ty::Ptr(..) => Loc::Ptr(
                         self.kernarg("s_load_dwordx2", 2, p.offset),
                         Box::new(Loc::Imm(0, false)),
+                        0,
                     ),
                     Ty::Bool => {
                         let s = self.kernarg("s_load_dword", 1, p.offset);
@@ -521,7 +526,13 @@ impl Sel<'_> {
             }
             Op::Select(c, a, b) => {
                 let (lc, la, lb) = (self.get(*c), self.get(*a), self.get(*b));
-                self.select(&ty, &lc, &la, &lb)?
+                if ty != Ty::Bool && self.uni.val(v) && !la.is_vgpr() && !lb.is_vgpr()
+                    && matches!(lc, Loc::Mask(_)) && !matches!(la, Loc::Ptr(..) | Loc::Lds(_))
+                {
+                    self.sselect(&lc, &la, &lb)?
+                } else {
+                    self.select(&ty, &lc, &la, &lb)?
+                }
             }
             Op::Conv(a) => {
                 let from = self.f.ty(*a).clone();
@@ -567,11 +578,13 @@ impl Sel<'_> {
                 Loc::V(d)
             }
             Op::PtrAdd(p, off) => match self.get(*p) {
-                Loc::Ptr(base, o) => {
-                    let off = self.get(*off);
-                    let sum = self.bin(Bin::Add, &Ty::U32, &o, &off)?;
-                    Loc::Ptr(base, Box::new(sum))
-                }
+                Loc::Ptr(base, o, k) => match self.get(*off) {
+                    Loc::Imm(c, _) => Loc::Ptr(base, o, k.wrapping_add(c)),
+                    off => {
+                        let sum = self.bin(Bin::Add, &Ty::U32, &o, &off)?;
+                        Loc::Ptr(base, Box::new(sum), k)
+                    }
+                },
                 Loc::Lds(o) => {
                     let off = self.get(*off);
                     Loc::Lds(Box::new(self.bin(Bin::Add, &Ty::U32, &o, &off)?))
@@ -598,18 +611,23 @@ impl Sel<'_> {
                 if self.uni.val(*p)
                     && self.uni.read_only_ptr(*p)
                     && matches!(self.f.ty(*p).pointee(), Some(Ty::I32 | Ty::U32 | Ty::F32))
-                    && matches!(self.get(*p), Loc::Ptr(_, ref o) if o.uniform()) =>
+                    && matches!(self.get(*p), Loc::Ptr(_, ref o, _) if o.uniform()) =>
             {
                 // Same address in every lane, from a buffer this kernel never writes.
-                let Loc::Ptr(base, off) = self.get(*p) else { unreachable!() };
+                let Loc::Ptr(base, off, k) = self.get(*p) else { unreachable!() };
                 let d = self.sreg();
                 let (soff, imm) = match *off {
-                    Loc::Imm(k, _) if k < (1 << 20) => (None, k),
+                    Loc::Imm(c, _) if c.wrapping_add(k) < (1 << 20) => (None, c.wrapping_add(k)),
+                    o if k < (1 << 20) && matches!(o, Loc::S(_)) => {
+                        let MO::R(r) = self.mo(&o)? else { unreachable!() };
+                        (Some(r), k)
+                    }
                     o => {
+                        let o = self.bin(Bin::Add, &Ty::U32, &o, &Loc::Imm(k, false))?;
                         let m = self.mo(&o)?;
                         let r = match m {
                             MO::R(r) => r,
-                            MO::P(_) => {
+                            _ => {
                                 let r = self.sreg();
                                 self.mi.push(MI::Sop1("s_mov_b32", MO::R(r), m));
                                 r
@@ -757,7 +775,7 @@ impl Sel<'_> {
                 self.mi.push(MI::Sop1("s_mov_b32", MO::R(d), MO::R(r)));
                 if matches!(l, Loc::S(_)) { Loc::S(d) } else { Loc::Mask(d) }
             }
-            Loc::Ptr(b, o) => Loc::Ptr(b, Box::new(self.unalias(*o)?)),
+            Loc::Ptr(b, o, k) => Loc::Ptr(b, Box::new(self.unalias(*o)?), k),
             Loc::Lds(o) => Loc::Lds(Box::new(self.unalias(*o)?)),
             l => l,
         })
@@ -803,14 +821,19 @@ impl Sel<'_> {
     /// Base SGPR pair, 32-bit VGPR offset operand and immediate offset for a pointer value.
     fn address(&mut self, p: Val) -> R<(VR, MO, i32)> {
         match self.get(p) {
-            Loc::Ptr(base, off) => {
-                if let Loc::Imm(k, _) = *off
-                    && k < 2048
+            Loc::Ptr(base, off, k) => {
+                if let Loc::Imm(c, _) = *off
+                    && c.wrapping_add(k) < 2048
                 {
                     let z = self.in_vgpr(&Loc::Imm(0, false))?;
-                    return Ok((base, z, k as i32));
+                    return Ok((base, z, c.wrapping_add(k) as i32));
                 }
-                let v = self.in_vgpr(&off)?;
+                if k < 2048 {
+                    let v = self.in_vgpr(&off)?;
+                    return Ok((base, v, k as i32));
+                }
+                let sum = self.bin(Bin::Add, &Ty::U32, &off, &Loc::Imm(k, false))?;
+                let v = self.in_vgpr(&sum)?;
                 Ok((base, v, 0))
             }
             _ => Err("memory access through a pointer that is not a kernel parameter".into()),
@@ -1122,6 +1145,24 @@ impl Sel<'_> {
         Ok(Loc::Mask(d))
     }
 
+    /// A select whose condition is the same in every active lane and whose operands are
+    /// scalar: SCC = (cond & exec) != 0, then s_cselect. The two must stay adjacent.
+    fn sselect(&mut self, c: &Loc, a: &Loc, b: &Loc) -> R<Loc> {
+        let mc = self.mask(c)?;
+        let ma = self.mo(a)?;
+        let mut mb = self.mo(b)?;
+        let lit = |m: &MO| matches!(m, MO::P(o) if o.src().1.is_some());
+        if lit(&ma) && lit(&mb) {
+            let r = self.sreg();
+            self.mi.push(MI::Sop1("s_mov_b32", MO::R(r), mb));
+            mb = MO::R(r);
+        }
+        let (t, d) = (self.sreg(), self.sreg());
+        self.mi.push(MI::Sop2("s_and_b32", MO::R(t), mc, EXEC));
+        self.mi.push(MI::Sop2("s_cselect_b32", MO::R(d), ma, mb));
+        Ok(Loc::S(d))
+    }
+
     fn select(&mut self, ty: &Ty, c: &Loc, a: &Loc, b: &Loc) -> R<Loc> {
         if let Loc::Imm(v, _) = c {
             return Ok(if *v != 0 { a.clone() } else { b.clone() });
@@ -1405,7 +1446,7 @@ impl Sel<'_> {
 fn loc_regs(l: &Loc) -> Vec<VR> {
     match l {
         Loc::S(r) | Loc::V(r) | Loc::Mask(r) => vec![*r],
-        Loc::Ptr(b, o) => [vec![*b], loc_regs(o)].concat(),
+        Loc::Ptr(b, o, _) => [vec![*b], loc_regs(o)].concat(),
         Loc::Lds(o) => loc_regs(o),
         _ => vec![],
     }
@@ -1416,6 +1457,7 @@ fn mo_loc(m: MO) -> Loc {
     match m {
         MO::R(r) => Loc::V(r),
         MO::P(o) => Loc::Fixed(o),
+        MO::Sub(..) => unreachable!("sub-registers appear only after selection"),
     }
 }
 
@@ -1447,6 +1489,118 @@ fn fold_int(k: Bin, x: u32, y: u32, signed: bool) -> Option<u32> {
 /// Moves each scalar buffer load up its straight-line block, past instructions that neither
 /// produce its address nor touch its result, so several loads are in flight before the first
 /// wait. (They read buffers the kernel never writes, so no store can be in the way.)
+/// Every operand slot of an instruction, for renaming.
+fn operands_mut(m: &mut MI) -> Vec<&mut MO> {
+    match m {
+        MI::Sop2(_, d, a, b) | MI::Vop2(_, d, a, b) => vec![d, a, b],
+        MI::Sop1(_, d, a) | MI::Vop1(_, d, a) => vec![d, a],
+        MI::Vop3(_, d, s, _) => std::iter::once(d).chain(s.iter_mut()).collect(),
+        MI::Vop3b(_, d, sd, s) => [d, sd].into_iter().chain(s.iter_mut()).collect(),
+        MI::Gload(_, d, a, ..) => vec![d, a],
+        MI::Gstore(_, a, dat, ..) => vec![a, dat],
+        MI::Gatomic(_, d, a, dat, ..) => vec![d, a, dat],
+        MI::Ds(_, d, a, dat, _) => d.iter_mut().chain(std::iter::once(a)).chain(dat.iter_mut()).collect(),
+        _ => vec![],
+    }
+}
+
+/// Merges runs of `global_load_dword` from the same base and address register at consecutive
+/// offsets into one `global_load_dwordx2/x3/x4` (fewer memory requests). The dwords' uses are
+/// renamed to the parts of the wide result. Only loads whose result register has no other
+/// definition are merged, and nothing between the loads may write the address, read or write
+/// the results, touch memory or branch.
+fn merge_loads(mut mi: Vec<MI>, vrs: &mut Vec<(Cls, u8)>) -> Vec<MI> {
+    if std::env::var_os("NEO_NO_MERGE").is_some() {
+        return mi;
+    }
+    let mut defs = vec![0u32; vrs.len()];
+    for m in &mi {
+        for d in m.regs().0 {
+            defs[d.0 as usize] += 1;
+        }
+    }
+    let single = |d: &MO, defs: &[u32], vrs: &[(Cls, u8)]| match d {
+        MO::R(r) => defs[r.0 as usize] == 1 && vrs[r.0 as usize] == (Cls::V, 1),
+        _ => false,
+    };
+    let mut rename: HashMap<VR, (VR, u8)> = HashMap::new();
+    let mut remove = vec![false; mi.len()];
+    let mut i = 0;
+    while i < mi.len() {
+        if remove[i] {
+            i += 1;
+            continue;
+        }
+        let MI::Gload("global_load_dword", d0, va, base, imm) = mi[i].clone() else {
+            i += 1;
+            continue;
+        };
+        if !single(&d0, &defs, vrs) {
+            i += 1;
+            continue;
+        }
+        let mut run = vec![(i, d0)];
+        let mut touched: HashSet<VR> = [d0].iter().filter_map(|m| if let MO::R(r) = m { Some(*r) } else { None }).collect();
+        let addr: Vec<VR> = [va].iter().filter_map(|m| if let MO::R(r) = m { Some(*r) } else { None }).chain([base]).collect();
+        let mut j = i + 1;
+        while j < mi.len() && run.len() < 4 {
+            match &mi[j] {
+                MI::Gload("global_load_dword", d, a, b, o)
+                    if *a == va && *b == base && *o == imm + 4 * run.len() as i32 && single(d, &defs, vrs) =>
+                {
+                    run.push((j, *d));
+                    if let MO::R(r) = d {
+                        touched.insert(*r);
+                    }
+                }
+                MI::Gload(..) | MI::Gstore(..) | MI::Gatomic(..) | MI::Ds(..) | MI::Barrier
+                | MI::Branch(..) | MI::Bind(_) | MI::LoopBegin | MI::LoopEnd | MI::Wait { .. } | MI::End => break,
+                m => {
+                    let (d, u) = m.regs();
+                    if d.iter().chain(&u).any(|r| touched.contains(r)) || d.iter().any(|r| addr.contains(r)) {
+                        break;
+                    }
+                }
+            }
+            j += 1;
+        }
+        if run.len() >= 2 {
+            let n = run.len() as u8;
+            let t = VR(vrs.len() as u32);
+            vrs.push((Cls::V, n));
+            let name = ["", "", "global_load_dwordx2", "global_load_dwordx3", "global_load_dwordx4"][n as usize];
+            mi[i] = MI::Gload(name, MO::R(t), va, base, imm);
+            for (k, (idx, d)) in run.iter().enumerate() {
+                if k > 0 {
+                    remove[*idx] = true;
+                }
+                if let MO::R(r) = d {
+                    rename.insert(*r, (t, k as u8));
+                }
+            }
+        }
+        i += 1;
+    }
+    if rename.is_empty() {
+        return mi;
+    }
+    let mut out = Vec::with_capacity(mi.len());
+    for (k, mut m) in mi.into_iter().enumerate() {
+        if remove[k] {
+            continue;
+        }
+        for o in operands_mut(&mut m) {
+            if let MO::R(r) = o
+                && let Some((t, i)) = rename.get(r)
+            {
+                *o = MO::Sub(*t, *i);
+            }
+        }
+        out.push(m);
+    }
+    out
+}
+
 fn hoist_scalar_loads(mut mi: Vec<MI>) -> Vec<MI> {
     const REACH: usize = 24;
     for i in 0..mi.len() {
@@ -1642,6 +1796,10 @@ impl Phys<'_> {
     fn op(&self, m: &MO) -> Opnd {
         match m {
             MO::P(o) => *o,
+            MO::Sub(r, i) => {
+                let n = self.assign[r.0 as usize] + *i as u32;
+                if self.vrs[r.0 as usize].0 == Cls::V { V(n) } else { S(n) }
+            }
             MO::R(r) => {
                 let n = self.assign[r.0 as usize];
                 if self.vrs[r.0 as usize].0 == Cls::V {

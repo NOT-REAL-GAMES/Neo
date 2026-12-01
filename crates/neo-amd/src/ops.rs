@@ -219,6 +219,7 @@ pub static FLAT: &[(&str, u32)] = &[
     ("global_load_dword", 0xc),
     ("global_load_dwordx2", 0xd),
     ("global_load_dwordx4", 0xe),
+    ("global_load_dwordx3", 0xf),
     ("global_store_byte", 0x18),
     ("global_store_dword", 0x1c),
     ("global_store_dwordx2", 0x1d),

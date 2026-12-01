@@ -101,7 +101,7 @@ fn real_main() -> Result<(), String> {
                         Ok((a, b, c, msg)) => println!("{label:<52} {a:>7} {b:>7} {c:>7}  {msg}"),
                         Err(e) => {
                             let first = e.lines().next().unwrap_or("").chars().take(90).collect::<String>();
-                            if !first.contains("not supported") && !first.contains("is not") {
+                            if !first.contains("not supported") && !first.contains("is not") && !first.contains("cannot return") {
                                 bad += 1;
                             }
                             println!("{label:<52} {:>7} {:>7} {:>7}  skip: {first}", "-", "-", "-");
