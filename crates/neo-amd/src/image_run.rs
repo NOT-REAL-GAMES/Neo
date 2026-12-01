@@ -121,6 +121,23 @@ pub fn run_buffers_timed(
     block: [u32; 3],
     reps: u32,
 ) -> Result<(Vec<Vec<u32>>, Duration), String> {
+    let map: Vec<usize> = (0..bufs.len()).collect();
+    run_buffers_mapped(k, raw, bufs, &map, scalars, groups, block, reps)
+}
+
+/// `run_buffers_timed` where pointer parameter `i` gets buffer `map[i]`, so two parameters
+/// can point at the same memory.
+#[allow(clippy::too_many_arguments)]
+pub fn run_buffers_mapped(
+    k: &Kernel,
+    raw: Option<(u32, u32, u32)>,
+    bufs: &[Vec<u32>],
+    map: &[usize],
+    scalars: &[u32],
+    groups: [u32; 3],
+    block: [u32; 3],
+    reps: u32,
+) -> Result<(Vec<Vec<u32>>, Duration), String> {
     let gpu = Gpu::open_igpu()?;
     let mut gbufs = Vec::new();
     for b in bufs {
@@ -134,7 +151,7 @@ pub fn run_buffers_timed(
         let bytes: Vec<u8> = if matches!(p.ty, Ty::Ptr(..)) {
             bi += 1;
             gbufs
-                .get(bi - 1)
+                .get(*map.get(bi - 1).ok_or("not enough buffers")?)
                 .ok_or("not enough buffers")?
                 .va
                 .to_le_bytes()

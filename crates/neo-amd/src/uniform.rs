@@ -19,6 +19,7 @@ pub struct Uniformity {
     pub read_only: HashSet<u32>,
     /// The parameter each pointer value derives from (by `PtrAdd` / casts).
     root: Vec<Option<u32>>,
+    clean: HashSet<Val>,
 }
 
 impl Uniformity {
@@ -26,10 +27,11 @@ impl Uniformity {
         self.vals[v.0 as usize]
     }
 
-    /// Whether loads through pointer `v` may use the scalar cache: a global pointer derived from
-    /// a parameter the kernel never writes.
-    pub fn read_only_ptr(&self, v: Val) -> bool {
-        self.root[v.0 as usize].is_some_and(|p| self.read_only.contains(&p))
+    /// Whether load `v` may use the scalar cache: no global write can precede it (see
+    /// `opt::clean_loads`; pointer parameters may alias, so per-parameter read-only is not
+    /// enough).
+    pub fn clean_load(&self, v: Val) -> bool {
+        self.clean.contains(&v)
     }
 
     pub fn analyze(f: &Func) -> Uniformity {
@@ -39,6 +41,7 @@ impl Uniformity {
             vars: (0..f.vars.len() as u32).map(Var).collect(),
             read_only: (0..f.params.len() as u32).collect(),
             root: vec![None; n],
+            clean: crate::opt::clean_loads(f),
         };
         roots(&f.body, &mut u.root);
         let mut written = HashSet::new();

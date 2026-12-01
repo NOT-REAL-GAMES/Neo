@@ -219,6 +219,7 @@ fn compile_with(f: &Func, target: Target, no_svars: bool) -> R<Kernel> {
         s.mi.push(MI::Sop1("s_mov_b32", MO::R(r), MO::P(I(0))));
         s.ret = Some(r);
     }
+    s.preload_builtins(&f.body);
     let end = s.label();
     s.regions.push(Region { exit: end });
     s.nodes(&f.body)?;
@@ -472,6 +473,32 @@ impl Sel<'_> {
         Ok(Loc::S(d))
     }
 
+    /// Loads every block_dim / grid_dim component the kernel reads, at entry.
+    fn preload_builtins(&mut self, nodes: &[Node]) {
+        for n in nodes {
+            match n {
+                Node::Def(_, Op::Builtin(b @ (Builtin::BlockDim | Builtin::GridDim), axis)) => {
+                    let key = (*b, *axis);
+                    if !self.builtins.contains_key(&key) {
+                        let base = self.f.params_bytes.next_multiple_of(4)
+                            + if *b == Builtin::GridDim { 12 } else { 0 };
+                        let r = self.kernarg("s_load_dword", 1, base + 4 * *axis as u32);
+                        self.builtins.insert(key, r);
+                    }
+                }
+                Node::If { then, els, .. } => {
+                    self.preload_builtins(then);
+                    self.preload_builtins(els);
+                }
+                Node::Loop { body, latch } => {
+                    self.preload_builtins(body);
+                    self.preload_builtins(latch);
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn kernarg(&mut self, name: &'static str, size: u8, offset: u32) -> VR {
         let d = self.vr(Cls::S, size);
         self.mi.push(MI::Smem(name, d, offset));
@@ -496,9 +523,17 @@ impl Sel<'_> {
                         Box::new(Loc::Imm(0, false)),
                         0,
                     ),
-                    Ty::Bool => {
-                        let s = self.kernarg("s_load_dword", 1, p.offset);
-                        self.cmp(Cmp::Ne, &Ty::U32, &Loc::S(s), &Loc::Imm(0, false))?
+                    // One-byte parameters are packed: load their dword and take the byte.
+                    Ty::Bool | Ty::U8 => {
+                        let w = self.kernarg("s_load_dword", 1, p.offset & !3);
+                        let d = self.sreg();
+                        let field = (8 * (p.offset & 3)) | (8 << 16);
+                        self.mi.push(MI::Sop2("s_bfe_u32", MO::R(d), MO::R(w), MO::P(I(field as i32))));
+                        if p.ty == Ty::Bool {
+                            self.cmp(Cmp::Ne, &Ty::U32, &Loc::S(d), &Loc::Imm(0, false))?
+                        } else {
+                            Loc::S(d)
+                        }
                     }
                     _ => Loc::S(self.kernarg("s_load_dword", 1, p.offset)),
                 }
@@ -506,20 +541,9 @@ impl Sel<'_> {
             Op::Builtin(b, axis) => match b {
                 Builtin::ThreadId => Loc::Fixed(V(VGPR_TID[*axis as usize])),
                 Builtin::BlockId => Loc::Fixed(S(SGPR_TGID[*axis as usize])),
-                Builtin::BlockDim | Builtin::GridDim => {
-                    let key = (*b, *axis);
-                    let r = match self.builtins.get(&key) {
-                        Some(r) => *r,
-                        None => {
-                            let base = (self.f.params_bytes.next_multiple_of(4))
-                                + if *b == Builtin::GridDim { 12 } else { 0 };
-                            let r = self.kernarg("s_load_dword", 1, base + 4 * *axis as u32);
-                            self.builtins.insert(key, r);
-                            r
-                        }
-                    };
-                    Loc::S(r)
-                }
+                // Loaded once in the prologue (see `preload_builtins`), so the register holds the
+                // value on every path, not only on the path that first read it.
+                Builtin::BlockDim | Builtin::GridDim => Loc::S(self.builtins[&(*b, *axis)]),
             },
             Op::Un(k, a) => self.un(*k, &ty, &self.get(*a))?,
             Op::Bin(k, a, b) => {
@@ -616,7 +640,7 @@ impl Sel<'_> {
             }
             Op::Load(p)
                 if self.uni.val(*p)
-                    && self.uni.read_only_ptr(*p)
+                    && self.uni.clean_load(v)
                     && matches!(self.f.ty(*p).pointee(), Some(Ty::I32 | Ty::U32 | Ty::F32))
                     && matches!(self.get(*p), Loc::Ptr(_, ref o, _) if o.uniform()) =>
             {

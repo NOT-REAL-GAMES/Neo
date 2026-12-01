@@ -154,6 +154,9 @@ impl Gen<'_> {
                 let p = &self.f.params[*i as usize];
                 if p.ty == Ty::Bool {
                     self.line(format!("{name} = trunc i8 %p{i} to i1"));
+                } else if p.ty == Ty::U8 {
+                    // u8 values are i32 inside the generated IR, as after a u8 load.
+                    self.line(format!("{name} = zext i8 %p{i} to i32"));
                 } else {
                     return alias(self, format!("%p{i}"));
                 }
@@ -364,15 +367,9 @@ pub fn llvm_ir(f: &Func) -> String {
         .iter()
         .enumerate()
         .map(|(i, p)| {
-            format!(
-                "{} {}%p{i}",
-                if p.ty == Ty::Bool { "i8" } else { lty(&p.ty) },
-                if matches!(p.ty, Ty::Ptr(..)) {
-                    "noalias "
-                } else {
-                    ""
-                }
-            )
+            // No `noalias`: neo kernels follow CUDA without `__restrict__`, so two pointer
+            // parameters may point at the same memory.
+            format!("{} %p{i}", if matches!(p.ty, Ty::Bool | Ty::U8) { "i8" } else { lty(&p.ty) })
         })
         .collect();
     for n in [

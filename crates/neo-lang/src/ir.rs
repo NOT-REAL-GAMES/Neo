@@ -1183,8 +1183,109 @@ impl Cx {
         }
     }
 
+    /// Whether evaluating `e` when its value is not needed is harmless: no memory access,
+    /// atomic, helper call or increment. `&&`, `||` and `?:` evaluate such operands eagerly
+    /// (as selects); anything else runs only when C semantics say it does.
+    fn eager_ok(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Int(..) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Ident(_) => true,
+            ExprKind::Unary(UnOp::Deref | UnOp::AddrOf, _) => false,
+            ExprKind::Unary(_, a) | ExprKind::Cast(_, a) | ExprKind::Field(a, _) => self.eager_ok(a),
+            ExprKind::Binary(_, a, b) => self.eager_ok(a) && self.eager_ok(b),
+            ExprKind::Ternary(c, a, b) => self.eager_ok(c) && self.eager_ok(a) && self.eager_ok(b),
+            ExprKind::Call(n, args) => {
+                !n.starts_with("atomic")
+                    && !self.helpers.contains_key(n.as_str())
+                    && args.iter().all(|a| self.eager_ok(a))
+            }
+            ExprKind::Index(..)
+            | ExprKind::Arrow(..)
+            | ExprKind::PreIncDec(..)
+            | ExprKind::PostIncDec(..) => false,
+        }
+    }
+
+    /// Runs `f` with `nodes` as the current node list (to append to a finished region).
+    fn append(&mut self, nodes: &mut Vec<Node>, f: impl FnOnce(&mut Self) -> R<()>) -> R<()> {
+        self.out.push(std::mem::take(nodes));
+        let r = f(self);
+        *nodes = self.out.pop().unwrap();
+        r
+    }
+
+    /// `a && b` / `a || b` whose right side must not run unless needed.
+    fn short_circuit(&mut self, and: bool, a: &Expr, b: &Expr) -> R<RV> {
+        let av = self.rvalue(a)?;
+        let av = self.conv(av, &Ty::Bool);
+        let t = self.new_var(if and { "&&" } else { "||" }.into(), Ty::Bool);
+        self.emit(Node::WriteVar(t, av));
+        let cond = if and { av } else { self.def(Ty::Bool, Op::Un(Un::Not, av)) };
+        let then = self.region(|cx| {
+            let bv = cx.rvalue(b)?;
+            let bv = cx.conv(bv, &Ty::Bool);
+            cx.emit(Node::WriteVar(t, bv));
+            Ok(())
+        })?;
+        self.emit(Node::If { cond, then, els: vec![] });
+        Ok(RV::S(self.def(Ty::Bool, Op::ReadVar(t))))
+    }
+
+    /// `c ? a : b` that evaluates only the chosen side.
+    fn lazy_ternary(&mut self, c: Val, a: &Expr, b: &Expr, span: Span) -> R<RV> {
+        let (mut ra, mut rb) = (None, None);
+        let mut then = self.region(|cx| {
+            ra = Some(cx.rv(a)?);
+            Ok(())
+        })?;
+        let mut els = self.region(|cx| {
+            rb = Some(cx.rv(b)?);
+            Ok(())
+        })?;
+        let scalar = matches!(ra, Some(RV::S(_)));
+        let (xa, xb) = match (ra.unwrap(), rb.unwrap()) {
+            (RV::S(x), RV::S(y)) => (vec![x], vec![y]),
+            (RV::V(x), RV::V(y)) if x.len() == y.len() => (x, y),
+            _ => return Err(err("`?:` sides must both be scalars or same-length vectors", span)),
+        };
+        let vars: Vec<Var> = xa
+            .iter()
+            .zip(&xb)
+            .map(|(x, y)| {
+                let t = self.common(&self.ty(*x), &self.ty(*y));
+                self.new_var("?:".into(), t)
+            })
+            .collect();
+        for (side, vals) in [(&mut then, &xa), (&mut els, &xb)] {
+            self.append(side, |cx| {
+                for (var, v) in vars.iter().zip(vals) {
+                    let t = cx.f.vars[var.0 as usize].1.clone();
+                    let v = cx.conv(*v, &t);
+                    cx.emit(Node::WriteVar(*var, v));
+                }
+                Ok(())
+            })?;
+        }
+        self.emit(Node::If { cond: c, then, els });
+        let out: Vec<Val> = vars
+            .iter()
+            .map(|var| {
+                let t = self.f.vars[var.0 as usize].1.clone();
+                self.def(t, Op::ReadVar(*var))
+            })
+            .collect();
+        Ok(if scalar { RV::S(out[0]) } else { RV::V(out) })
+    }
+
     fn rv(&mut self, e: &Expr) -> R<RV> {
         match &e.kind {
+            ExprKind::Binary(op @ (BinOp::And | BinOp::Or), a, b) if !self.eager_ok(b) => {
+                self.short_circuit(*op == BinOp::And, a, b)
+            }
+            ExprKind::Ternary(c, a, b) if !(self.eager_ok(a) && self.eager_ok(b)) => {
+                let c = self.rvalue(c)?;
+                let c = self.conv(c, &Ty::Bool);
+                self.lazy_ternary(c, a, b, e.span)
+            }
             ExprKind::Ident(n) => match self.lookup(n) {
                 Some(Binding::Value(v)) => Ok(RV::S(v)),
                 Some(Binding::Var(var)) => {

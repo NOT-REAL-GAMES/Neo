@@ -11,13 +11,13 @@ use neo_lang::ir::{Func, Node, Op, Space, Ty, Val};
 use std::collections::{HashMap, HashSet};
 
 pub fn cse(f: &Func) -> Func {
-    let read_only = read_only_roots(f);
+    let clean = clean_loads(f);
     let mut cx = Cse {
         f,
         rename: HashMap::new(),
         scopes: vec![HashMap::new()],
         root: HashMap::new(),
-        read_only,
+        clean,
         epoch: HashMap::new(),
         next: 0,
         writes: count_writes(&f.body),
@@ -54,7 +54,8 @@ struct Cse<'f> {
     rename: HashMap<Val, Val>,
     scopes: Vec<HashMap<String, Val>>,
     root: HashMap<Val, u32>,
-    read_only: HashSet<u32>,
+    /// Global loads no store, atomic or synchronised write can precede (see `clean_loads`).
+    clean: HashSet<Val>,
     /// A variable's current version: reads of the same version see the same value. Bumped at
     /// every write (and at a loop entry for everything the loop writes), never reset, so a
     /// read after an `if` that wrote the variable on either side gets a new version.
@@ -103,8 +104,7 @@ impl Cse<'_> {
         let pure = match op {
             Op::Atomic(..) | Op::ReadVar(_) => false,
             Op::Load(p) => {
-                matches!(self.f.ty(*p), Ty::Ptr(Space::Global, _))
-                    && self.root.get(p).is_some_and(|r| self.read_only.contains(r))
+                matches!(self.f.ty(*p), Ty::Ptr(Space::Global, _)) && self.clean.contains(&v)
             }
             _ => true,
         };
@@ -180,41 +180,83 @@ impl Cse<'_> {
     }
 }
 
-/// Pointer parameters never stored to or updated atomically.
-fn read_only_roots(f: &Func) -> HashSet<u32> {
-    let mut root: HashMap<Val, u32> = HashMap::new();
-    let mut written = HashSet::new();
-    fn walk(ns: &[Node], root: &mut HashMap<Val, u32>, written: &mut HashSet<u32>) {
-        for n in ns {
-            match n {
-                Node::Def(v, op) => {
-                    let r = match op {
-                        Op::Param(i) => Some(*i),
-                        Op::PtrAdd(p, _) | Op::Conv(p) => root.get(p).copied(),
-                        _ => None,
-                    };
-                    if let Some(r) = r {
-                        root.insert(*v, r);
+/// Global loads that no write to global memory can precede in their thread: no store or
+/// atomic earlier on any path to them (or anywhere in an enclosing loop, which repeats), and
+/// no barrier after which another thread's earlier store may be visible. Such a load reads
+/// memory as it was when the kernel started, whatever its pointer aliases, so it can be
+/// deduplicated, hoisted, and read through the scalar cache. Pointer parameters may alias
+/// (neo kernels follow CUDA, without `__restrict__`), so "this parameter is never written"
+/// is not enough.
+pub fn clean_loads(f: &Func) -> HashSet<Val> {
+    fn global(f: &Func, p: Val) -> bool {
+        matches!(f.ty(p), Ty::Ptr(Space::Global, _))
+    }
+    fn writes(f: &Func, ns: &[Node]) -> bool {
+        ns.iter().any(|n| match n {
+            Node::Store { ptr, .. } => global(f, *ptr),
+            Node::Def(_, Op::Atomic(_, p, _)) => global(f, *p),
+            Node::If { then, els, .. } => writes(f, then) || writes(f, els),
+            Node::Loop { body, latch } => writes(f, body) || writes(f, latch),
+            _ => false,
+        })
+    }
+    fn barriers(ns: &[Node]) -> bool {
+        ns.iter().any(|n| match n {
+            Node::Barrier => true,
+            Node::If { then, els, .. } => barriers(then) || barriers(els),
+            Node::Loop { body, latch } => barriers(body) || barriers(latch),
+            _ => false,
+        })
+    }
+    struct W<'a> {
+        f: &'a Func,
+        /// Some global write appears earlier in the program text (any thread may have made
+        /// it, then reached a barrier, or exited).
+        wrote: bool,
+        out: HashSet<Val>,
+    }
+    impl W<'_> {
+        /// Returns whether this thread may have written by the end of `ns` (false when `ns`
+        /// always returns, since nothing follows it).
+        fn walk(&mut self, ns: &[Node], mut dirty: bool) -> bool {
+            for n in ns {
+                match n {
+                    Node::Def(v, Op::Load(p)) if global(self.f, *p) && !dirty => {
+                        self.out.insert(*v);
                     }
-                    if let Op::Atomic(_, p, _) = op {
-                        written.extend(root.get(p).copied());
+                    Node::Def(_, Op::Atomic(_, p, _)) if global(self.f, *p) => {
+                        dirty = true;
+                        self.wrote = true;
                     }
+                    Node::Store { ptr, .. } if global(self.f, *ptr) => {
+                        dirty = true;
+                        self.wrote = true;
+                    }
+                    Node::Barrier => dirty |= self.wrote,
+                    Node::Return => return false,
+                    Node::If { then, els, .. } => {
+                        let a = self.walk(then, dirty);
+                        let b = self.walk(els, dirty);
+                        dirty = a || b;
+                    }
+                    Node::Loop { body, latch } => {
+                        let w = writes(self.f, body) || writes(self.f, latch);
+                        self.wrote |= w;
+                        let b = barriers(body) || barriers(latch);
+                        let d = dirty || w || (b && self.wrote);
+                        self.walk(body, d);
+                        self.walk(latch, d);
+                        dirty = d;
+                    }
+                    _ => {}
                 }
-                Node::Store { ptr, .. } => written.extend(root.get(ptr).copied()),
-                Node::If { then, els, .. } => {
-                    walk(then, root, written);
-                    walk(els, root, written);
-                }
-                Node::Loop { body, latch } => {
-                    walk(body, root, written);
-                    walk(latch, root, written);
-                }
-                _ => {}
             }
+            dirty
         }
     }
-    walk(&f.body, &mut root, &mut written);
-    (0..f.params.len() as u32).filter(|p| !written.contains(p)).collect()
+    let mut w = W { f, wrote: false, out: HashSet::new() };
+    w.walk(&f.body, false);
+    w.out
 }
 
 /// Loop-invariant code motion. A pure operation (or a load from a read-only global buffer)
@@ -224,11 +266,11 @@ fn read_only_roots(f: &Func) -> HashSet<u32> {
 /// moved work then sits behind a copy of that test (`if (cond) { hoisted; loop }`), which keeps
 /// loads from being speculated. Loops are handled innermost first.
 pub fn licm(f: &Func) -> Func {
-    let read_only = read_only_roots(f);
+    let clean = clean_loads(f);
     let mut cx = Licm {
         vals: f.vals.clone(),
         root: HashMap::new(),
-        read_only,
+        clean,
     };
     let body = cx.nodes(f.body.clone());
     Func {
@@ -241,7 +283,8 @@ pub fn licm(f: &Func) -> Func {
 struct Licm {
     vals: Vec<Ty>,
     root: HashMap<Val, u32>,
-    read_only: HashSet<u32>,
+    /// Global loads no store, atomic or synchronised write can precede (see `clean_loads`).
+    clean: HashSet<Val>,
 }
 
 fn exits(ns: &[Node]) -> bool {
@@ -302,8 +345,7 @@ impl Licm {
         match op {
             Op::ReadVar(_) | Op::Atomic(..) | Op::Param(_) | Op::Builtin(..) | Op::Shared(_) => false,
             Op::Load(p) => {
-                matches!(self.vals[p.0 as usize], Ty::Ptr(Space::Global, _))
-                    && self.root.get(p).is_some_and(|r| self.read_only.contains(r))
+                matches!(self.vals[p.0 as usize], Ty::Ptr(Space::Global, _)) && self.clean.contains(&v)
             }
             _ => !matches!(self.vals[v.0 as usize], Ty::Bool),
         }
