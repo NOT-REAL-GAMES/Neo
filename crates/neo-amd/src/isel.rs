@@ -163,6 +163,7 @@ pub fn compile(f: &Func) -> R<Kernel> {
 }
 
 pub fn compile_for(f: &Func, target: Target) -> R<Kernel> {
+    let f = &crate::opt::cse(f);
     match compile_with(f, target, false) {
         Err(e) if e.contains("out of scalar registers") => compile_with(f, target, true),
         r => r,
@@ -208,7 +209,7 @@ fn compile_with(f: &Func, target: Target, no_svars: bool) -> R<Kernel> {
     s.nodes(&f.body)?;
     s.mi.push(MI::Bind(end));
     s.mi.push(MI::End);
-    let mi = insert_waits(s.mi);
+    let mi = insert_waits(hoist_scalar_loads(s.mi));
     let (assign, vgprs, sgprs) = allocate(&mi, &s.vrs)?;
     let mut code = emit(&mi, &assign, &s.vrs, s.next_label)?;
     let mut vgprs = vgprs;
@@ -720,10 +721,19 @@ impl Sel<'_> {
         }
         let rr = MO::R(r);
         match self.mi.last_mut() {
-            Some(MI::Vop1(_, d, _) | MI::Vop2(_, d, _, _) | MI::Vop3(_, d, _, _) | MI::Sop1(_, d, _) | MI::Sop2(_, d, _, _))
-                if *d == MO::R(t) =>
-            {
+            Some(
+                MI::Vop1(_, d, _)
+                | MI::Vop2(_, d, _, _)
+                | MI::Vop3(_, d, _, _)
+                | MI::Sop1(_, d, _)
+                | MI::Sop2(_, d, _, _)
+                | MI::Gload(_, d, ..),
+            ) if *d == MO::R(t) => {
                 *d = rr;
+                true
+            }
+            Some(MI::Sload(_, d, ..)) if *d == t => {
+                *d = r;
                 true
             }
             _ => false,
@@ -1360,6 +1370,42 @@ fn fold_int(k: Bin, x: u32, y: u32, signed: bool) -> Option<u32> {
         Bin::Max => x.max(y),
         Bin::Div | Bin::Rem => return None,
     })
+}
+
+// ---------------------------------------------------------------- scheduling
+
+/// Moves each scalar buffer load up its straight-line block, past instructions that neither
+/// produce its address nor touch its result, so several loads are in flight before the first
+/// wait. (They read buffers the kernel never writes, so no store can be in the way.)
+fn hoist_scalar_loads(mut mi: Vec<MI>) -> Vec<MI> {
+    const REACH: usize = 24;
+    for i in 0..mi.len() {
+        if !matches!(mi[i], MI::Sload(..)) {
+            continue;
+        }
+        let (defs, uses) = mi[i].regs();
+        let mut j = i;
+        while j > 0 && i - j < REACH {
+            let prev = &mi[j - 1];
+            if matches!(
+                prev,
+                MI::Branch(..) | MI::Bind(_) | MI::LoopBegin | MI::LoopEnd | MI::Wait { .. } | MI::Barrier | MI::End
+            ) {
+                break;
+            }
+            // EXEC writes do not matter to a scalar load; register dependences do.
+            let (pd, pu) = prev.regs();
+            if pd.iter().any(|r| uses.contains(r) || defs.contains(r)) || pu.iter().any(|r| defs.contains(r)) {
+                break;
+            }
+            j -= 1;
+        }
+        if j < i {
+            let m = mi.remove(i);
+            mi.insert(j, m);
+        }
+    }
+    mi
 }
 
 // ---------------------------------------------------------------- wait counts

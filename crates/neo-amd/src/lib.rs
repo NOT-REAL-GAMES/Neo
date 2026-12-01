@@ -8,6 +8,7 @@ pub mod image_run;
 pub mod isel;
 pub mod kernel;
 pub mod llvm;
+pub mod opt;
 pub mod oracle;
 pub mod stress;
 pub mod uniform;
