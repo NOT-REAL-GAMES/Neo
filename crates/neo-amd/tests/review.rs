@@ -116,3 +116,37 @@ fn short_circuit_guards_a_load() {
     assert_eq!(b, expect, "LLVM");
     assert_eq!(a, expect, "neo-amd");
 }
+
+#[test]
+fn u64_pack_shift_and_atomic_min() {
+    // The compute rasterizer's depth test: a 64-bit key built from shifts and ors, reduced with
+    // a 64-bit atomicMin, then taken apart again with a 64-bit shift and mask.
+    let src = "kernel fn k(global u8* slots, global u8* out) {
+        let i: u32 = thread_id().x;
+        let depth: u32 = (i * 37u) % 61u + 1u;
+        let key: unsigned long long = (((unsigned long long)depth) << 40) | (((unsigned long long)(i & 255u)) << 32) | ((unsigned long long)(0xff000000u | i));
+        atomicMin(&((unsigned long long*)slots)[i % 4u], key);
+        ((unsigned int*)out)[i * 2u] = (unsigned int)(key >> 40);
+        ((unsigned int*)out)[i * 2u + 1u] = (unsigned int)(key & 0xffffffffull);
+    }";
+    let n = 64u32;
+    let key = |i: u32| -> u64 { (((i * 37) % 61 + 1) as u64) << 40 | ((i & 255) as u64) << 32 | (0xff00_0000 | i) as u64 };
+    let mut slots = vec![u64::MAX; 4];
+    for i in 0..n {
+        slots[(i % 4) as usize] = slots[(i % 4) as usize].min(key(i));
+    }
+    let expect_slots: Vec<u32> = slots.iter().flat_map(|s| [*s as u32, (*s >> 32) as u32]).collect();
+    let expect_out: Vec<u32> = (0..n).flat_map(|i| [(key(i) >> 40) as u32, key(i) as u32]).collect();
+    let f = lower(src);
+    let k = neo_amd::isel::compile(&f).unwrap();
+    let lk = llvm("u64", &f);
+    let bufs = vec![vec![u32::MAX; 8], vec![0; 2 * n as usize]];
+    for (name, r) in [
+        ("neo-amd", run_buffers_mapped(&k, None, &bufs, &[0, 1], &[], [1, 1, 1], [64, 1, 1], 1)),
+        ("LLVM", run_buffers_mapped(&lk.kernel, Some((lk.rsrc1, lk.rsrc2, lk.user_prefix)), &bufs, &[0, 1], &[], [1, 1, 1], [64, 1, 1], 1)),
+    ] {
+        let r = r.unwrap().0;
+        assert_eq!(r[0], expect_slots, "{name} slots");
+        assert_eq!(r[1], expect_out, "{name} out");
+    }
+}

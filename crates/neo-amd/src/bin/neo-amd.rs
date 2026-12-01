@@ -111,6 +111,196 @@ fn real_main() -> Result<(), String> {
             }
             if bad == 0 { Ok(()) } else { Err(format!("{bad} kernel(s) failed")) }
         }
+        Some("occlusion") => {
+            // Two-phase occlusion culling for the compute rasterizer: render the clusters seen
+            // last frame, build a depth-tile pyramid, render only the other clusters it does not
+            // hide, then record visibility for the next frame. Checks the last frame against
+            // rasterizing every instance, for neo-amd and LLVM 21.
+            let path = args.get(2).ok_or("missing file")?;
+            let num = |i: usize, d: f32| args.get(i).map(|s| s.parse::<f32>().unwrap()).unwrap_or(d);
+            let (w, h, time) = (num(3, 1280.0) as u32, num(4, 720.0) as u32, num(5, 9.0));
+            let g = neo_amd::stress::Grid { x: num(6, 256.0) as u32, y: num(7, 256.0) as u32, z: num(8, 128.0) as u32 };
+            let out = args.get(9);
+            use neo_amd::stress::*;
+            let gpu = neo_amd::kernel::Gpu::open_igpu()?;
+            let up = |b: &[u8]| -> Result<_, String> {
+                let mut x = gpu.alloc(b.len() as u64)?;
+                x.bytes()[..b.len()].copy_from_slice(b);
+                Ok(x)
+            };
+            let (aos, spheres) = stress_instances_clustered(&g);
+            let nc = (spheres.len() / 16) as u32;
+            let n = g.x * g.y * g.z;
+            let mesh = up(&demo_mesh())?;
+            let inst = up(&aosoa_from(&aos, 32))?;
+            let clusters = up(&spheres)?;
+            let mut cam = gpu.alloc(112)?;
+            let packed = gpu.alloc(w as u64 * h as u64 * 8)?;
+            let mut pixels = gpu.alloc(w as u64 * h as u64 * 4)?;
+            let (tw, th) = (w.div_ceil(16), h.div_ceil(16));
+            let hiz = gpu.alloc(tw as u64 * th as u64 * 4)?;
+            let mut vis = gpu.alloc(nc as u64 * 4)?;
+            let list1 = gpu.alloc(nc as u64 * 4)?;
+            let list2 = gpu.alloc(nc as u64 * 4)?;
+            let mut count1 = gpu.alloc(4)?;
+            let mut count2 = gpu.alloc(4)?;
+            struct K {
+                neo: neo_amd::kernel::Kernel,
+                llvm: neo_amd::oracle::LlvmKernel,
+            }
+            let mut ks = std::collections::HashMap::new();
+            for name in ["instance_clear", "instance_raster", "instance_resolve", "hiz_build", "cluster_cull", "cluster_raster"] {
+                let f = neo_amd::image_run::lower_file(path, name)?;
+                let llvm = neo_amd::oracle::compile(&f, "gfx1036", std::path::Path::new("target/oracle"))?;
+                ks.insert(name, K { neo: neo_amd::isel::compile(&f)?, llvm });
+            }
+            let mut frames = vec![];
+            for llvm in [false, true] {
+                vis.dwords().fill(0);
+                let mut report = vec![];
+                for (fi, t) in [time - 2.0 / 60.0, time - 1.0 / 60.0, time].into_iter().enumerate() {
+                    let c = camera(w, h, t, &g);
+                    cam.bytes()[..c.len()].copy_from_slice(&c);
+                    let last = fi == 2;
+                    let mut times: Vec<(String, std::time::Duration)> = vec![];
+                    macro_rules! go {
+                        ($name:expr, $groups:expr, $block:expr, $sc:expr, $label:expr) => {{
+                            let k = &ks[$name];
+                            let ptrs = [("packed", packed.va), ("pixels", pixels.va), ("mesh", mesh.va), ("instances", inst.va), ("camera", cam.va),
+                                ("clusters", clusters.va), ("hiz", hiz.va), ("visible", vis.va)];
+                            let mut ptrs = ptrs.to_vec();
+                            let sc: Vec<(&str, u32)> = $sc;
+                            let bos = [&packed, &pixels, &mesh, &inst, &cam, &clusters, &hiz, &vis, &list1, &list2, &count1, &count2];
+                            let lp: &[(&str, u64)] = &[];
+                            let _ = lp;
+                            ptrs.extend(sc.iter().filter(|(n, _)| *n == "@list1").map(|_| ("list", list1.va)));
+                            ptrs.extend(sc.iter().filter(|(n, _)| *n == "@list1").map(|_| ("count", count1.va)));
+                            ptrs.extend(sc.iter().filter(|(n, _)| *n == "@list2").map(|_| ("list", list2.va)));
+                            ptrs.extend(sc.iter().filter(|(n, _)| *n == "@list2").map(|_| ("count", count2.va)));
+                            let t = if llvm {
+                                let params = neo_amd::image_run::pack_named(&k.llvm.kernel, &ptrs, &sc)?;
+                                gpu.launch_raw(&k.llvm.kernel, &params, $groups, $block, k.llvm.rsrc1, k.llvm.rsrc2, k.llvm.user_prefix, &bos)?
+                            } else {
+                                let params = neo_amd::image_run::pack_named(&k.neo, &ptrs, &sc)?;
+                                gpu.launch(&k.neo, &params, $groups, $block, &bos)?
+                            };
+                            times.push(($label.to_string(), t));
+                        }};
+                    }
+                    let base = vec![("width", w), ("height", h), ("time", t.to_bits()), ("frame", fi as u32), ("cluster_count", nc)];
+                    let with = |extra: &[(&'static str, u32)]| -> Vec<(&'static str, u32)> {
+                        let mut v = base.clone();
+                        v.extend_from_slice(extra);
+                        v
+                    };
+                    let pix = [w.div_ceil(16), h.div_ceil(16), 1];
+                    let cull = [nc.div_ceil(64), 1, 1];
+                    count1.dwords()[0] = 0;
+                    count2.dwords()[0] = 0;
+                    go!("instance_clear", pix, [16, 16, 1], with(&[]), "clear");
+                    go!("cluster_cull", cull, [64, 1, 1], with(&[("mode", 0), ("@list1", 0)]), "cull 1");
+                    go!("cluster_raster", [nc, 1, 1], [32, 1, 1], with(&[("@list1", 0)]), "raster 1");
+                    go!("hiz_build", [tw.div_ceil(8), th.div_ceil(8), 1], [8, 8, 1], with(&[]), "depth tiles");
+                    go!("cluster_cull", cull, [64, 1, 1], with(&[("mode", 1), ("@list2", 0)]), "cull 2");
+                    go!("cluster_raster", [nc, 1, 1], [32, 1, 1], with(&[("@list2", 0)]), "raster 2");
+                    go!("hiz_build", [tw.div_ceil(8), th.div_ceil(8), 1], [8, 8, 1], with(&[]), "depth tiles");
+                    go!("cluster_cull", cull, [64, 1, 1], with(&[("mode", 2), ("@list1", 0)]), "visibility");
+                    go!("instance_resolve", pix, [16, 16, 1], with(&[]), "resolve");
+                    let (c1, c2) = (count1.dwords()[0], count2.dwords()[0]);
+                    if last {
+                        frames.push(pixels.dwords()[..(w * h) as usize].to_vec());
+                        report.push(format!("clusters drawn {c1} + {c2} of {nc} ({:.1}%)", (c1 + c2) as f64 * 100.0 / nc as f64));
+                        let total: std::time::Duration = times.iter().map(|x| x.1).sum();
+                        report.push(times.iter().map(|(l, d)| format!("{l} {:.2}", d.as_secs_f64() * 1e3)).collect::<Vec<_>>().join(", "));
+                        report.push(format!("culled frame total {:.2} ms", total.as_secs_f64() * 1e3));
+                        // Reference: every instance, no cluster culling.
+                        times.clear();
+                        go!("instance_clear", pix, [16, 16, 1], with(&[]), "clear");
+                        go!("instance_raster", [n.div_ceil(64), 1, 1], [64, 1, 1], with(&[]), "raster all");
+                        go!("instance_resolve", pix, [16, 16, 1], with(&[]), "resolve");
+                        let total: std::time::Duration = times.iter().map(|x| x.1).sum();
+                        report.push(format!("unculled frame total {:.2} ms", total.as_secs_f64() * 1e3));
+                        frames.push(pixels.dwords()[..(w * h) as usize].to_vec());
+                    }
+                }
+                println!("{}:\n  {}", if llvm { "LLVM 21" } else { "neo-amd" }, report.join("\n  "));
+            }
+            let diff = |a: &[u32], b: &[u32]| a.iter().zip(b).filter(|(x, y)| x != y).count();
+            println!("culled vs unculled: neo {} px differ, LLVM {} px differ; neo vs LLVM culled {} px differ",
+                diff(&frames[0], &frames[1]), diff(&frames[2], &frames[3]), diff(&frames[0], &frames[2]));
+            if let Some(o) = out {
+                let rgba: Vec<u8> = frames[0].iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+                image::save_buffer(o, &rgba, w, h, image::ColorType::Rgba8).map_err(|e| e.to_string())?;
+            }
+            let bad = diff(&frames[0], &frames[1]) + diff(&frames[2], &frames[3]) + diff(&frames[0], &frames[2]);
+            if bad != 0 { Err("frames differ".into()) } else { Ok(()) }
+        }
+        Some("raster") => {
+            // The compute-rasterizer stress variant (clear, raster one thread per instance with a
+            // 64-bit atomicMin depth test, resolve), neo-amd vs LLVM 21, plus a frame PNG.
+            let path = args.get(2).ok_or("missing file")?;
+            let num = |i: usize, d: f32| args.get(i).map(|s| s.parse::<f32>().unwrap()).unwrap_or(d);
+            let (w, h, time) = (num(3, 1280.0) as u32, num(4, 720.0) as u32, num(5, 9.0));
+            let g = neo_amd::stress::Grid { x: num(6, 256.0) as u32, y: num(7, 256.0) as u32, z: num(8, 128.0) as u32 };
+            let out = args.get(9);
+            let group = std::env::var("NEO_AOSOA").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
+            use neo_amd::stress::*;
+            let gpu = neo_amd::kernel::Gpu::open_igpu()?;
+            let up = |b: &[u8]| -> Result<_, String> {
+                let mut x = gpu.alloc(b.len() as u64)?;
+                x.bytes()[..b.len()].copy_from_slice(b);
+                Ok(x)
+            };
+            let mesh = up(&demo_mesh())?;
+            let inst = up(&stress_instances_aosoa(&g, group))?;
+            let cam = up(&camera(w, h, time, &g))?;
+            let packed = gpu.alloc(w as u64 * h as u64 * 8)?;
+            let mut pixels = gpu.alloc(w as u64 * h as u64 * 4)?;
+            let n = g.x * g.y * g.z;
+            let ptrs = [("packed", packed.va), ("pixels", pixels.va), ("mesh", mesh.va), ("instances", inst.va), ("camera", cam.va)];
+            let sc = [("width", w), ("height", h), ("time", time.to_bits()), ("frame", 0u32)];
+            let f = |k: &str| neo_amd::image_run::lower_file(path, k);
+            let (fc, fr, fs) = (f("instance_clear")?, f("instance_raster")?, f("instance_resolve")?);
+            let mut frames = vec![];
+            for llvm in [false, true] {
+                let mut times = vec![];
+                for (fun, groups, block) in [
+                    (&fc, [w.div_ceil(16), h.div_ceil(16), 1], [16, 16, 1]),
+                    (&fr, [n.div_ceil(64), 1, 1], [64, 1, 1]),
+                    (&fs, [w.div_ceil(16), h.div_ceil(16), 1], [16, 16, 1]),
+                ] {
+                    let mut best = std::time::Duration::MAX;
+                    let bos = [&packed, &pixels, &mesh, &inst, &cam];
+                    for _ in 0..3 {
+                        let t = if llvm {
+                            let lk = neo_amd::oracle::compile(fun, "gfx1036", std::path::Path::new("target/oracle"))?;
+                            let params = neo_amd::image_run::pack_named(&lk.kernel, &ptrs, &sc)?;
+                            gpu.launch_raw(&lk.kernel, &params, groups, block, lk.rsrc1, lk.rsrc2, lk.user_prefix, &bos)?
+                        } else {
+                            let k = neo_amd::isel::compile(fun)?;
+                            let params = neo_amd::image_run::pack_named(&k, &ptrs, &sc)?;
+                            gpu.launch(&k, &params, groups, block, &bos)?
+                        };
+                        best = best.min(t);
+                        // Re-clear before the next raster repeat so each repeat does the same work.
+                        if std::ptr::eq(fun, &fr) {
+                            break;
+                        }
+                    }
+                    times.push(best);
+                }
+                let total: std::time::Duration = times.iter().sum();
+                println!("{}: clear {:?}, raster {:?}, resolve {:?}, total {total:?}", if llvm { "LLVM 21" } else { "neo-amd" }, times[0], times[1], times[2]);
+                frames.push(pixels.dwords()[..(w * h) as usize].to_vec());
+            }
+            let differ = frames[0].iter().zip(&frames[1]).filter(|(a, b)| a != b).count();
+            println!("{} of {} pixels identical, {differ} differ", w * h - differ as u32, w * h);
+            if let Some(o) = out {
+                let rgba: Vec<u8> = frames[0].iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+                image::save_buffer(o, &rgba, w, h, image::ColorType::Rgba8).map_err(|e| e.to_string())?;
+            }
+            if differ != 0 { Err("outputs differ".into()) } else { Ok(()) }
+        }
         Some("stress") => {
             // A stress-quads kernel over live-window's instance grid, neo-amd vs LLVM 21.
             let path = args.get(2).ok_or("missing file")?;

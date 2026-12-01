@@ -16,6 +16,7 @@ fn lty(t: &Ty) -> &'static str {
         Ty::Bool => "i1",
         Ty::I32 | Ty::U32 => "i32",
         Ty::U8 => "i8",
+        Ty::U64 => "i64",
         Ty::F32 => "float",
         Ty::Ptr(Space::Global, _) => "ptr addrspace(1)",
         Ty::Ptr(Space::Shared, _) => "ptr addrspace(3)",
@@ -46,7 +47,7 @@ impl Gen<'_> {
         let _ = writeln!(self.out, "{l}:");
     }
     fn n(&self, v: Val) -> String {
-        self.names[&v].clone()
+        self.names.get(&v).cloned().unwrap_or_else(|| panic!("oracle: no name for {v:?}"))
     }
     fn line(&mut self, s: String) {
         self.out.push_str("  ");
@@ -188,7 +189,13 @@ impl Gen<'_> {
                 self.line(format!("{name} = {s}"));
             }
             Op::Bin(k, a, b) => {
-                let (x, y) = (self.n(*a), self.n(*b));
+                let (x, mut y) = (self.n(*a), self.n(*b));
+                if ty == Ty::U64 && *self.f.ty(*b) != Ty::U64 {
+                    // A 64-bit shift's amount is a u32 in the IR.
+                    let z = self.t();
+                    self.line(format!("{z} = zext i32 {y} to i64"));
+                    y = z;
+                }
                 let signed = ty == Ty::I32;
                 let s = match (k, &ty) {
                     (Bin::Add, Ty::F32) => format!("fadd float {x}, {y}"),
@@ -265,6 +272,17 @@ impl Gen<'_> {
                 if int(&from) && int(&ty) || matches!((&from, &ty), (Ty::Ptr(..), Ty::Ptr(..))) {
                     return alias(self, x);
                 }
+                let wide = match (&from, &ty) {
+                    (Ty::U32 | Ty::U8, Ty::U64) => Some("zext i32"),
+                    (Ty::I32, Ty::U64) => Some("sext i32"),
+                    (Ty::U64, Ty::U32 | Ty::I32) => Some("trunc i64"),
+                    _ => None,
+                };
+                if let Some(o) = wide {
+                    let to = if ty == Ty::U64 { "i64" } else { "i32" };
+                    self.line(format!("{name} = {o} {x} to {to}"));
+                    return alias(self, name);
+                }
                 let o = match (&from, &ty) {
                     (Ty::I32, Ty::F32) => "sitofp",
                     (Ty::U32 | Ty::U8, Ty::F32) => "uitofp",
@@ -320,7 +338,8 @@ impl Gen<'_> {
                 let scope = if pt.ends_with("(3)") { "workgroup" } else { "agent" };
                 let (p, x) = (self.n(*p), self.n(*x));
                 self.line(format!(
-                    "{name} = atomicrmw {op} {pt} {p}, i32 {x} syncscope(\"{scope}\") monotonic, align 4"
+                    "{name} = atomicrmw {op} {pt} {p}, {lt} {x} syncscope(\"{scope}\") monotonic, align {}",
+                    if ty == Ty::U64 { 8 } else { 4 }
                 ));
             }
             Op::ReadVar(var) => {

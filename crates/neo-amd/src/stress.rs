@@ -50,8 +50,12 @@ fn quat_from_euler(pitch: f32, yaw: f32, roll: f32) -> [f32; 4] {
 /// `stress_instances` repacked AoSoA with `group` lanes per group: each attribute is a stream
 /// (4-aligned, one after another) of groups of `group` elements.
 pub fn stress_instances_aosoa(g: &Grid, group: u32) -> Vec<u8> {
-    let aos = stress_instances(g);
-    let count = (g.x * g.y * g.z) as usize;
+    aosoa_from(&stress_instances(g), group)
+}
+
+/// Repacks an AoS instance blob (`stress_instances` format) AoSoA with `group` lanes per group.
+pub fn aosoa_from(aos: &[u8], group: u32) -> Vec<u8> {
+    let count = u32::from_le_bytes(aos[12..16].try_into().unwrap()) as usize;
     let gs = group as usize;
     let padded = count.div_ceil(gs) * gs;
     let fields = [(1u32, 2u32, 0usize, 12usize), (2, 3, 12, 16), (3, 1, 28, 8), (4, 4, 36, 4)];
@@ -171,4 +175,49 @@ pub fn words(b: &[u8]) -> Vec<u32> {
             u32::from_le_bytes(w)
         })
         .collect()
+}
+
+/// `stress_instances` reordered into clusters of 32 (bricks of 4 x 4 x 2 grid cells, brick by
+/// brick), and each cluster's bounding sphere (center xyz, radius; f32 x 4) covering its quads.
+/// Needs x and y divisible by 4 and z by 2.
+pub fn stress_instances_clustered(g: &Grid) -> (Vec<u8>, Vec<u8>) {
+    assert!(g.x % 4 == 0 && g.y % 4 == 0 && g.z % 2 == 0, "grid must be a multiple of 4 x 4 x 2");
+    let aos = stress_instances(g);
+    let mut out = aos.clone();
+    let rec = |id: usize| 112 + id * 40;
+    let f = |b: &[u8], at: usize| f32::from_bits(u32::from_le_bytes(b[at..at + 4].try_into().unwrap()));
+    let mut spheres = Vec::new();
+    let mut next = 0usize;
+    for bz in 0..g.z / 2 {
+        for by in 0..g.y / 4 {
+            for bx in 0..g.x / 4 {
+                let first = next;
+                for z in 0..2 {
+                    for y in 0..4 {
+                        for x in 0..4 {
+                            let (gx, gy, gz) = (bx * 4 + x, by * 4 + y, bz * 2 + z);
+                            let src = rec((gz * g.x * g.y + gy * g.x + gx) as usize);
+                            out[rec(next)..rec(next) + 40].copy_from_slice(&aos[src..src + 40]);
+                            next += 1;
+                        }
+                    }
+                }
+                let ids = first..next;
+                let mut c = [0f32; 3];
+                for i in ids.clone() {
+                    for k in 0..3 {
+                        c[k] += f(&out, rec(i) + k * 4) / 32.0;
+                    }
+                }
+                let mut r = 0f32;
+                for i in ids {
+                    let d: f32 = (0..3).map(|k| (f(&out, rec(i) + k * 4) - c[k]).powi(2)).sum::<f32>().sqrt();
+                    let (sx, sy) = (f(&out, rec(i) + 28), f(&out, rec(i) + 32));
+                    r = r.max(d + (sx * sx + sy * sy).sqrt());
+                }
+                spheres.extend([c[0], c[1], c[2], r * 1.01 + 0.001].map(|v| v.to_bits().to_le_bytes()).concat());
+            }
+        }
+    }
+    (out, spheres)
 }

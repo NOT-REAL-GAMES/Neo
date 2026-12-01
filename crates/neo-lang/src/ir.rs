@@ -25,6 +25,8 @@ pub enum Ty {
     F32,
     /// Only as a memory element type: loads zero-extend to u32, stores truncate.
     U8,
+    /// `unsigned long long`: conversions, bitwise ops, shifts, loads, stores and atomics.
+    U64,
     Ptr(Space, Box<Ty>),
     /// Only as a pointee: a struct from the kernel or the prelude, by index in `Func::structs`.
     Struct(u32),
@@ -41,12 +43,12 @@ impl Ty {
         match self {
             Ty::U8 | Ty::Bool => 1,
             Ty::I32 | Ty::U32 | Ty::F32 => 4,
-            Ty::Ptr(..) => 8,
+            Ty::Ptr(..) | Ty::U64 => 8,
             Ty::Struct(_) => 0,
         }
     }
     pub fn is_int(&self) -> bool {
-        matches!(self, Ty::I32 | Ty::U32 | Ty::U8)
+        matches!(self, Ty::I32 | Ty::U32 | Ty::U8 | Ty::U64)
     }
     pub fn pointee(&self) -> Option<&Ty> {
         match self {
@@ -64,6 +66,7 @@ impl fmt::Display for Ty {
             Ty::U32 => write!(f, "u32"),
             Ty::F32 => write!(f, "f32"),
             Ty::U8 => write!(f, "u8"),
+            Ty::U64 => write!(f, "u64"),
             Ty::Ptr(Space::Global, t) => write!(f, "global {t}*"),
             Ty::Ptr(Space::Shared, t) => write!(f, "shared {t}*"),
             Ty::Struct(i) => write!(f, "struct#{i}"),
@@ -310,6 +313,7 @@ fn scalar_named(base: &str) -> Option<Ty> {
         "i32" | "int" | "signed int" => Ty::I32,
         "u32" | "uint" | "unsigned int" | "u8x4_unorm" => Ty::U32,
         "u8" | "unsigned char" => Ty::U8,
+        "u64" | "unsigned long long" | "unsigned long long int" => Ty::U64,
         "f32" | "float" => Ty::F32,
         _ => return None,
     })
@@ -556,6 +560,8 @@ impl Cx {
     fn common(&self, a: &Ty, b: &Ty) -> Ty {
         if *a == Ty::F32 || *b == Ty::F32 {
             Ty::F32
+        } else if *a == Ty::U64 || *b == Ty::U64 {
+            Ty::U64
         } else if *a == Ty::U32 || *b == Ty::U32 {
             Ty::U32
         } else {
@@ -1115,7 +1121,10 @@ impl Cx {
             }
             BinOp::Shl | BinOp::Shr => {
                 // C: the result has the (promoted) left operand's type.
-                let t = if ta == Ty::U32 { Ty::U32 } else { Ty::I32 };
+                let t = match ta {
+                    Ty::U32 | Ty::U64 => ta.clone(),
+                    _ => Ty::I32,
+                };
                 if !ta.is_int() && ta != Ty::Bool || !tb.is_int() && tb != Ty::Bool {
                     return Err(err("shift of a non-integer", span));
                 }
@@ -1384,8 +1393,18 @@ impl Cx {
         match &e.kind {
             ExprKind::Int(v, suffix) => {
                 let unsigned = suffix.contains('u') || *v > i32::MAX as u64;
-                if *v > u32::MAX as u64 {
-                    return Err(err("64-bit integers are not supported yet", e.span));
+                if *v > u32::MAX as u64 || suffix.to_ascii_lowercase().contains("ll") {
+                    // (u64)hi << 32 | (u64)lo: constants stay 32-bit in the IR.
+                    let lo = self.konst(Ty::U32, *v as u32);
+                    let lo = self.def(Ty::U64, Op::Conv(lo));
+                    if *v >> 32 == 0 {
+                        return Ok(lo);
+                    }
+                    let hi = self.konst(Ty::U32, (*v >> 32) as u32);
+                    let hi = self.def(Ty::U64, Op::Conv(hi));
+                    let k = self.konst(Ty::U32, 32);
+                    let hi = self.def(Ty::U64, Op::Bin(Bin::Shl, hi, k));
+                    return Ok(self.def(Ty::U64, Op::Bin(Bin::Or, hi, lo)));
                 }
                 Ok(self.konst(if unsigned { Ty::U32 } else { Ty::I32 }, *v as u32))
             }
@@ -1578,6 +1597,7 @@ impl Cx {
                 .ok_or_else(|| err(format!("`{name}` needs memory, not a variable"), span))?;
             let t = match t {
                 CTy::S(t @ (Ty::I32 | Ty::U32)) => t,
+                CTy::S(Ty::U64) if !matches!(k, Atomic::Sub) => Ty::U64,
                 _ => return Err(err(format!("`{name}` on this type is not supported yet"), span)),
             };
             let v = self.rvalue(value)?;

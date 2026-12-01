@@ -546,6 +546,10 @@ impl Sel<'_> {
                 Builtin::BlockDim | Builtin::GridDim => Loc::S(self.builtins[&(*b, *axis)]),
             },
             Op::Un(k, a) => self.un(*k, &ty, &self.get(*a))?,
+            Op::Bin(k, a, b) if ty == Ty::U64 => {
+                let (la, lb) = (self.get(*a), self.get(*b));
+                self.bin64(*k, &la, &lb)?
+            }
             Op::Bin(k, a, b) => {
                 let (la, lb) = (self.get(*a), self.get(*b));
                 self.bin(*k, &ty, &la, &lb)?
@@ -564,6 +568,10 @@ impl Sel<'_> {
                 } else {
                     self.select(&ty, &lc, &la, &lb)?
                 }
+            }
+            Op::Conv(a) if ty == Ty::U64 || *self.f.ty(*a) == Ty::U64 => {
+                let from = self.f.ty(*a).clone();
+                self.conv64(&from, &ty, &self.get(*a))?
             }
             Op::Conv(a) => {
                 let from = self.f.ty(*a).clone();
@@ -604,6 +612,13 @@ impl Sel<'_> {
                         Atomic::Exch => "global_atomic_swap",
                     };
                     let (base, vaddr, imm) = self.address(*p)?;
+                    if ty == Ty::U64 {
+                        let name = leak(format!("{name}_x2"));
+                        let d = self.vr(Cls::V, 2);
+                        self.mi.push(MI::Gatomic(name, MO::R(d), vaddr, data, base, imm));
+                        self.loc.insert(v, Loc::V(d));
+                        return Ok(());
+                    }
                     self.mi.push(MI::Gatomic(name, MO::R(d), vaddr, data, base, imm));
                 }
                 Loc::V(d)
@@ -675,10 +690,11 @@ impl Sel<'_> {
                 let name = match elem {
                     Ty::U8 => "global_load_ubyte",
                     Ty::I32 | Ty::U32 | Ty::F32 => "global_load_dword",
+                    Ty::U64 => "global_load_dwordx2",
                     t => return Err(format!("loads of {t} are not supported yet")),
                 };
                 let (base, vaddr, imm) = self.address(*p)?;
-                let d = self.vreg();
+                let d = if elem == Ty::U64 { self.vr(Cls::V, 2) } else { self.vreg() };
                 self.mi.push(MI::Gload(name, MO::R(d), vaddr, base, imm));
                 Loc::V(d)
             }
@@ -695,6 +711,12 @@ impl Sel<'_> {
                 let d = self.sreg();
                 self.mi.push(MI::Sop1("s_mov_b32", MO::R(d), MO::R(r)));
                 Loc::S(d)
+            }
+            Op::ReadVar(var) if ty == Ty::U64 => {
+                let r = self.var_reg(*var);
+                let d = self.vr(Cls::V, 2);
+                self.copy64(d, r);
+                Loc::V(d)
             }
             Op::ReadVar(var) => {
                 let r = self.var_reg(*var);
@@ -796,6 +818,11 @@ impl Sel<'_> {
 
     fn unalias(&mut self, l: Loc) -> R<Loc> {
         Ok(match l {
+            Loc::V(r) if self.var_regs.contains(&r) && self.vrs[r.0 as usize].1 == 2 => {
+                let d = self.vr(Cls::V, 2);
+                self.copy64(d, r);
+                Loc::V(d)
+            }
             Loc::V(r) if self.var_regs.contains(&r) => {
                 let d = self.vreg();
                 self.mi.push(MI::Vop1("v_mov_b32", MO::R(d), MO::R(r)));
@@ -812,16 +839,89 @@ impl Sel<'_> {
         })
     }
 
+    /// Copies a 64-bit VGPR pair.
+    fn copy64(&mut self, d: VR, s: VR) {
+        for i in 0..2 {
+            self.mi.push(MI::Vop1("v_mov_b32", MO::Sub(d, i), MO::Sub(s, i)));
+        }
+    }
+
+    /// A u64 value's VGPR pair.
+    fn pair(&self, l: &Loc) -> R<VR> {
+        match l {
+            Loc::V(r) if self.vrs[r.0 as usize] == (Cls::V, 2) => Ok(*r),
+            l => Err(format!("expected a 64-bit value, got {l:?}")),
+        }
+    }
+
+    /// Conversions to and from u64 (zero- or sign-extend, truncate).
+    fn conv64(&mut self, from: &Ty, to: &Ty, a: &Loc) -> R<Loc> {
+        match (from, to) {
+            (Ty::U64, Ty::U64) => Ok(a.clone()),
+            (Ty::U32 | Ty::U8 | Ty::I32 | Ty::Bool, Ty::U64) => {
+                let lo = if *from == Ty::Bool {
+                    self.select(&Ty::U32, a, &Loc::Imm(1, false), &Loc::Imm(0, false))?
+                } else {
+                    a.clone()
+                };
+                let m = self.mo(&lo)?;
+                let d = self.vr(Cls::V, 2);
+                self.mi.push(MI::Vop1("v_mov_b32", MO::Sub(d, 0), m));
+                if *from == Ty::I32 {
+                    self.mi.push(MI::Vop2("v_ashrrev_i32", MO::Sub(d, 1), MO::P(I(31)), MO::Sub(d, 0)));
+                } else {
+                    self.mi.push(MI::Vop1("v_mov_b32", MO::Sub(d, 1), MO::P(I(0))));
+                }
+                Ok(Loc::V(d))
+            }
+            (Ty::U64, Ty::U32 | Ty::I32) => {
+                let p = self.pair(a)?;
+                let d = self.vreg();
+                self.mi.push(MI::Vop1("v_mov_b32", MO::R(d), MO::Sub(p, 0)));
+                Ok(Loc::V(d))
+            }
+            _ => Err(format!("conversion {from} -> {to} is not supported")),
+        }
+    }
+
+    /// Bitwise operations and shifts on u64 pairs.
+    fn bin64(&mut self, k: Bin, a: &Loc, b: &Loc) -> R<Loc> {
+        let pa = self.pair(a)?;
+        let d = self.vr(Cls::V, 2);
+        match k {
+            Bin::Shl | Bin::Shr => {
+                let name = if k == Bin::Shl { "v_lshlrev_b64" } else { "v_lshrrev_b64" };
+                let amt = self.mo(b)?;
+                self.mi.push(MI::Vop3(name, MO::R(d), vec![amt, MO::R(pa)], 0));
+            }
+            Bin::And | Bin::Or | Bin::Xor => {
+                let pb = self.pair(b)?;
+                let name = match k {
+                    Bin::And => "v_and_b32",
+                    Bin::Or => "v_or_b32",
+                    _ => "v_xor_b32",
+                };
+                for i in 0..2 {
+                    self.mi.push(MI::Vop2(name, MO::Sub(d, i), MO::Sub(pa, i), MO::Sub(pb, i)));
+                }
+            }
+            k => return Err(format!("u64 {k:?} is not supported yet")),
+        }
+        Ok(Loc::V(d))
+    }
+
     /// A non-bool variable kept in an SGPR (uniform).
     fn svar(&self, var: Var) -> bool {
-        self.f.vars[var.0 as usize].1 != Ty::Bool && !self.no_svars && self.uni.vars.contains(&var)
+        !matches!(self.f.vars[var.0 as usize].1, Ty::Bool | Ty::U64) && !self.no_svars && self.uni.vars.contains(&var)
     }
 
     fn var_reg(&mut self, var: Var) -> VR {
         if let Some(r) = self.vars.get(&var) {
             return *r;
         }
-        let r = if self.f.vars[var.0 as usize].1 == Ty::Bool
+        let r = if self.f.vars[var.0 as usize].1 == Ty::U64 {
+            self.vr(Cls::V, 2)
+        } else if self.f.vars[var.0 as usize].1 == Ty::Bool
             || (!self.no_svars && self.uni.vars.contains(&var))
         {
             self.sreg()
@@ -1344,6 +1444,7 @@ impl Sel<'_> {
                 let name = match elem {
                     Ty::U8 => "global_store_byte",
                     Ty::I32 | Ty::U32 | Ty::F32 => "global_store_dword",
+                    Ty::U64 => "global_store_dwordx2",
                     t => return Err(format!("stores of {t} are not supported yet")),
                 };
                 let lv = self.get(*val);
@@ -1356,6 +1457,9 @@ impl Sel<'_> {
                 let l = self.get(*v);
                 if self.retarget(*v, &l, r) {
                     // The value's instruction now writes the variable directly.
+                } else if self.f.vars[var.0 as usize].1 == Ty::U64 {
+                    let s = self.pair(&l)?;
+                    self.copy64(r, s);
                 } else if self.svar(*var) {
                     // Uniform variable: every active lane writes the same value.
                     if l.uniform() {

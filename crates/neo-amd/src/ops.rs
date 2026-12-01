@@ -185,6 +185,7 @@ pub static VOP3: &[(&str, u32)] = &[
     ("v_ldexp_f32", 0x362),
     ("v_mad_u64_u32", 0x176),
     ("v_lshlrev_b64", 0x2ff),
+    ("v_lshrrev_b64", 0x300),
 ];
 
 pub static DS: &[(&str, u32)] = &[
@@ -234,5 +235,15 @@ pub static FLAT: &[(&str, u32)] = &[
     ("global_atomic_xor", 0x3b),
     ("global_atomic_swap", 0x30),
     ("global_atomic_sub", 0x33),
+    ("global_atomic_add_x2", 0x52),
+    ("global_atomic_sub_x2", 0x53),
+    ("global_atomic_smin_x2", 0x55),
+    ("global_atomic_umin_x2", 0x56),
+    ("global_atomic_smax_x2", 0x57),
+    ("global_atomic_umax_x2", 0x58),
+    ("global_atomic_and_x2", 0x59),
+    ("global_atomic_or_x2", 0x5a),
+    ("global_atomic_xor_x2", 0x5b),
+    ("global_atomic_swap_x2", 0x50),
 ];
 

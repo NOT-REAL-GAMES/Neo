@@ -179,3 +179,30 @@ pub fn run_buffers_mapped(
         .collect();
     Ok((out, best))
 }
+
+/// Packs a kernel's parameters by name: pointer parameters from `ptrs` (name, GPU address),
+/// scalars `width`, `height`, `time`, `frame` and `instance_count`.
+pub fn pack_named(
+    k: &Kernel,
+    ptrs: &[(&str, u64)],
+    scalars: &[(&str, u32)],
+) -> Result<Vec<u8>, String> {
+    let mut out = vec![0u8; k.params_bytes as usize];
+    for p in &k.params {
+        let bytes: Vec<u8> = if matches!(p.ty, Ty::Ptr(..)) {
+            let (_, va) = ptrs
+                .iter()
+                .find(|(n, _)| *n == p.name)
+                .ok_or_else(|| format!("no buffer for pointer parameter `{}`", p.name))?;
+            va.to_le_bytes().to_vec()
+        } else {
+            let (_, v) = scalars
+                .iter()
+                .find(|(n, _)| *n == p.name)
+                .ok_or_else(|| format!("no value for parameter `{}: {}`", p.name, p.ty))?;
+            v.to_le_bytes()[..p.ty.size() as usize].to_vec()
+        };
+        out[p.offset as usize..p.offset as usize + bytes.len()].copy_from_slice(&bytes);
+    }
+    Ok(out)
+}

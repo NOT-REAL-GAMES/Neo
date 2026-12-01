@@ -1,0 +1,813 @@
+// The compute rasterizer (one thread per quad, 64-bit atomicMin depth test) with frustum culling,
+// a no-clipping fast path, and two-phase cluster occlusion culling against 16 x 16 depth tiles.
+// Driven by `neo-amd occlusion`; clusters are 32 instances (bricks of 4 x 4 x 2 grid cells).
+
+kernel fn instance_clear(global u8* packed, u32 width, u32 height) {
+    let x: u32 = block_id().x * block_dim().x + thread_id().x;
+    let y: u32 = block_id().y * block_dim().y + thread_id().y;
+    if (x >= width || y >= height) {
+        return;
+    }
+    let idx: u32 = y * width + x;
+    ((unsigned long long*)packed)[idx] = 0xffffffff00090605ull;
+}
+
+kernel fn instance_resolve(global u8* pixels, global u8* packed, u32 width, u32 height) {
+    let x: u32 = block_id().x * block_dim().x + thread_id().x;
+    let y: u32 = block_id().y * block_dim().y + thread_id().y;
+    if (x >= width || y >= height) {
+        return;
+    }
+    let idx: u32 = y * width + x;
+    let value: unsigned long long = ((unsigned long long*)packed)[idx];
+    ((unsigned int*)pixels)[idx] = (unsigned int)(value & 0xffffffffull);
+}
+
+kernel fn instance_raster(global u8* packed, u32 width, u32 height, global u8* mesh, global u8* instances, global u8* camera, f32 time, u32 frame) {
+    let instance_id: u32 = block_id().x * block_dim().x + thread_id().x;
+    let instance_count: u32 = neo_instance_count(instances);
+    if (instance_id >= instance_count || width == 0u || height == 0u) {
+        return;
+    }
+
+    struct NeoStressCamera {
+        float4 origin;
+        float4 right;
+        float4 up;
+        float4 forward;
+        uint4 grid;
+        float4 view;
+        uint4 config;
+    };
+    let cam: NeoStressCamera* = (NeoStressCamera*)camera;
+    let pos: vec3f = neo_instance_position3f(instances, instance_id);
+    let rot: vec4f = neo_instance_rotation4f(instances, instance_id);
+    let scale: vec2f = neo_instance_scale2f(instances, instance_id);
+    // Frustum cull: skip a quad whose bounding sphere lies wholly outside a side plane or behind
+    // the near plane. Conservative, so the frame is the same as without it.
+    {
+        // Squared radius with a margin; squared distances avoid a square root.
+        let r2: f32 = (scale.x * scale.x + scale.y * scale.y) * 1.03f + 0.001f;
+        let ox: f32 = pos.x - cam->origin.x;
+        let oy: f32 = pos.y - cam->origin.y;
+        let oz: f32 = pos.z - cam->origin.z;
+        let vx: f32 = ox * cam->right.x + oy * cam->right.y + oz * cam->right.z;
+        let vy: f32 = ox * cam->up.x + oy * cam->up.y + oz * cam->up.z;
+        let vz: f32 = ox * cam->forward.x + oy * cam->forward.y + oz * cam->forward.z;
+        let tx: f32 = cam->view.x;
+        let ty: f32 = cam->view.y;
+        let dx: f32 = fabsf(vx) - vz * tx;
+        let dy: f32 = fabsf(vy) - vz * ty;
+        let out_x: bool = dx > 0.0f && dx * dx > r2 * (1.0f + tx * tx);
+        let out_y: bool = dy > 0.0f && dy * dy > r2 * (1.0f + ty * ty);
+        let dz: f32 = 0.05f - vz;
+        if (dz > 0.0f && dz * dz > r2) {
+            return;
+        }
+        if (out_x || out_y) {
+            return;
+        }
+    }
+    let c: u32 = neo_instance_color4u8(instances, instance_id);
+    let rx: f32 = rot.x;
+    let ry: f32 = rot.y;
+    let rz: f32 = rot.z;
+    let rw: f32 = rot.w;
+    let axis_x_x: f32 = 1.0f + 2.0f * (-ry * ry - rz * rz);
+    let axis_x_y: f32 = 2.0f * (rw * rz + rx * ry);
+    let axis_x_z: f32 = 2.0f * (-rw * ry + rx * rz);
+    let axis_y_x: f32 = 2.0f * (-rw * rz + rx * ry);
+    let axis_y_y: f32 = 1.0f + 2.0f * (-rx * rx - rz * rz);
+    let axis_y_z: f32 = 2.0f * (rw * rx + ry * rz);
+    let normal_x: f32 = 2.0f * (rw * ry + rz * rx);
+    let normal_y: f32 = 2.0f * (-rw * rx + rz * ry);
+    let normal_z: f32 = 1.0f + 2.0f * (-rx * rx - ry * ry);
+
+    let rel_x: f32 = pos.x - cam->origin.x;
+    let rel_y: f32 = pos.y - cam->origin.y;
+    let rel_z: f32 = pos.z - cam->origin.z;
+    let inv_rel_len: f32 = rsqrtf(fmaxf(0.000001f, rel_x * rel_x + rel_y * rel_y + rel_z * rel_z));
+    let shade: f32 = fmaxf(0.18f, fabsf(normal_x * (-rel_x * inv_rel_len) + normal_y * (-rel_y * inv_rel_len) + normal_z * (-rel_z * inv_rel_len)));
+
+    // Fast path: no corner behind the near plane, so the quad is two triangles (0, 1, 2) and
+    // (0, 2, 3) with the same arithmetic as the clipping path, in registers instead of arrays.
+    let wx0: f32 = pos.x + axis_x_x * -scale.x + axis_y_x * -scale.y;
+    let wy0: f32 = pos.y + axis_x_y * -scale.x + axis_y_y * -scale.y;
+    let wz0: f32 = pos.z + axis_x_z * -scale.x + axis_y_z * -scale.y;
+    let vx0: f32 = wx0 - cam->origin.x;
+    let vy0: f32 = wy0 - cam->origin.y;
+    let vz0: f32 = wz0 - cam->origin.z;
+    let cz0: f32 = vx0 * cam->forward.x + vy0 * cam->forward.y + vz0 * cam->forward.z;
+    let wx1: f32 = pos.x + axis_x_x * scale.x + axis_y_x * -scale.y;
+    let wy1: f32 = pos.y + axis_x_y * scale.x + axis_y_y * -scale.y;
+    let wz1: f32 = pos.z + axis_x_z * scale.x + axis_y_z * -scale.y;
+    let vx1: f32 = wx1 - cam->origin.x;
+    let vy1: f32 = wy1 - cam->origin.y;
+    let vz1: f32 = wz1 - cam->origin.z;
+    let cz1: f32 = vx1 * cam->forward.x + vy1 * cam->forward.y + vz1 * cam->forward.z;
+    let wx2: f32 = pos.x + axis_x_x * scale.x + axis_y_x * scale.y;
+    let wy2: f32 = pos.y + axis_x_y * scale.x + axis_y_y * scale.y;
+    let wz2: f32 = pos.z + axis_x_z * scale.x + axis_y_z * scale.y;
+    let vx2: f32 = wx2 - cam->origin.x;
+    let vy2: f32 = wy2 - cam->origin.y;
+    let vz2: f32 = wz2 - cam->origin.z;
+    let cz2: f32 = vx2 * cam->forward.x + vy2 * cam->forward.y + vz2 * cam->forward.z;
+    let wx3: f32 = pos.x + axis_x_x * -scale.x + axis_y_x * scale.y;
+    let wy3: f32 = pos.y + axis_x_y * -scale.x + axis_y_y * scale.y;
+    let wz3: f32 = pos.z + axis_x_z * -scale.x + axis_y_z * scale.y;
+    let vx3: f32 = wx3 - cam->origin.x;
+    let vy3: f32 = wy3 - cam->origin.y;
+    let vz3: f32 = wz3 - cam->origin.z;
+    let cz3: f32 = vx3 * cam->forward.x + vy3 * cam->forward.y + vz3 * cam->forward.z;
+    if (cz0 >= 0.05f && cz1 >= 0.05f && cz2 >= 0.05f && cz3 >= 0.05f) {
+        let cx0: f32 = vx0 * cam->right.x + vy0 * cam->right.y + vz0 * cam->right.z;
+        let cy0: f32 = vx0 * cam->up.x + vy0 * cam->up.y + vz0 * cam->up.z;
+        let inv_z_0: f32 = 1.0f / cz0;
+        let sx_0: f32 = (cx0 * inv_z_0 / cam->view.x * 0.5f + 0.5f) * as_f32(width);
+        let sy_0: f32 = (0.5f - cy0 * inv_z_0 / cam->view.y * 0.5f) * as_f32(height);
+        let lx_over_z_0: f32 = -scale.x * inv_z_0;
+        let ly_over_z_0: f32 = -scale.y * inv_z_0;
+        let cx1: f32 = vx1 * cam->right.x + vy1 * cam->right.y + vz1 * cam->right.z;
+        let cy1: f32 = vx1 * cam->up.x + vy1 * cam->up.y + vz1 * cam->up.z;
+        let inv_z_1: f32 = 1.0f / cz1;
+        let sx_1: f32 = (cx1 * inv_z_1 / cam->view.x * 0.5f + 0.5f) * as_f32(width);
+        let sy_1: f32 = (0.5f - cy1 * inv_z_1 / cam->view.y * 0.5f) * as_f32(height);
+        let lx_over_z_1: f32 = scale.x * inv_z_1;
+        let ly_over_z_1: f32 = -scale.y * inv_z_1;
+        let cx2: f32 = vx2 * cam->right.x + vy2 * cam->right.y + vz2 * cam->right.z;
+        let cy2: f32 = vx2 * cam->up.x + vy2 * cam->up.y + vz2 * cam->up.z;
+        let inv_z_2: f32 = 1.0f / cz2;
+        let sx_2: f32 = (cx2 * inv_z_2 / cam->view.x * 0.5f + 0.5f) * as_f32(width);
+        let sy_2: f32 = (0.5f - cy2 * inv_z_2 / cam->view.y * 0.5f) * as_f32(height);
+        let lx_over_z_2: f32 = scale.x * inv_z_2;
+        let ly_over_z_2: f32 = scale.y * inv_z_2;
+        let cx3: f32 = vx3 * cam->right.x + vy3 * cam->right.y + vz3 * cam->right.z;
+        let cy3: f32 = vx3 * cam->up.x + vy3 * cam->up.y + vz3 * cam->up.z;
+        let inv_z_3: f32 = 1.0f / cz3;
+        let sx_3: f32 = (cx3 * inv_z_3 / cam->view.x * 0.5f + 0.5f) * as_f32(width);
+        let sy_3: f32 = (0.5f - cy3 * inv_z_3 / cam->view.y * 0.5f) * as_f32(height);
+        let lx_over_z_3: f32 = -scale.x * inv_z_3;
+        let ly_over_z_3: f32 = scale.y * inv_z_3;
+            {
+                let area: f32 = (sx_1 - sx_0) * (sy_2 - sy_0) - (sy_1 - sy_0) * (sx_2 - sx_0);
+                if (!(fabsf(area) < 0.00001f)) {
+                let min_x_f: f32 = fmaxf(0.0f, floorf(fminf(sx_0, fminf(sx_1, sx_2))));
+                let max_x_f: f32 = fminf(as_f32(width - 1u), ceilf(fmaxf(sx_0, fmaxf(sx_1, sx_2))));
+                let min_y_f: f32 = fmaxf(0.0f, floorf(fminf(sy_0, fminf(sy_1, sy_2))));
+                let max_y_f: f32 = fminf(as_f32(height - 1u), ceilf(fmaxf(sy_0, fmaxf(sy_1, sy_2))));
+                let min_x_i: int = (int)min_x_f;
+                let max_x_i: int = (int)max_x_f;
+                let min_y_i: int = (int)min_y_f;
+                let max_y_i: int = (int)max_y_f;
+                for (int py_i = min_y_i; py_i <= max_y_i; ++py_i) {
+                    let py: f32 = as_f32(py_i) + 0.5f;
+                    for (int px_i = min_x_i; px_i <= max_x_i; ++px_i) {
+                        let px: f32 = as_f32(px_i) + 0.5f;
+                        let w0: f32 = ((px - sx_1) * (sy_2 - sy_1) - (py - sy_1) * (sx_2 - sx_1)) / area;
+                        let w1: f32 = ((px - sx_2) * (sy_0 - sy_2) - (py - sy_2) * (sx_0 - sx_2)) / area;
+                        let w2: f32 = 1.0f - w0 - w1;
+                        if (w0 >= -0.0001f && w1 >= -0.0001f && w2 >= -0.0001f) {
+                            let pixel_inv_z: f32 = w0 * inv_z_0 + w1 * inv_z_1 + w2 * inv_z_2;
+                            if (pixel_inv_z > 0.0f) {
+                                let pixel_z: f32 = 1.0f / pixel_inv_z;
+                                let depth_norm: f32 = fminf(0.999999f, fmaxf(0.0f, pixel_z / (pixel_z + 512.0f)));
+                                let depth_key: unsigned int = (unsigned int)(depth_norm * 16777214.0f);
+                                let tie_key: unsigned int = (instance_id * 1664525u + 1013904223u) & 255u;
+                                let local_x_hit: f32 = (w0 * lx_over_z_0 + w1 * lx_over_z_1 + w2 * lx_over_z_2) / pixel_inv_z;
+                                let local_y_hit: f32 = (w0 * ly_over_z_0 + w1 * ly_over_z_1 + w2 * ly_over_z_2) / pixel_inv_z;
+                                let checker_x: int = (int)floorf((local_x_hit / (scale.x * 2.0f) + 0.5f) * 8.0f);
+                                let checker_y: int = (int)floorf((local_y_hit / (scale.y * 2.0f) + 0.5f) * 8.0f);
+                                let checker_scale: f32 = (((checker_x + checker_y) & 1) == 0) ? 1.0f : 0.55f;
+                                let b: u32 = as_u32(as_f32(c & 255u) * shade * checker_scale) & 255u;
+                                let g: u32 = as_u32(as_f32((c >> 8u) & 255u) * shade * checker_scale) & 255u;
+                                let r: u32 = as_u32(as_f32((c >> 16u) & 255u) * shade * checker_scale) & 255u;
+                                let out_color: u32 = b | (g << 8u) | (r << 16u) | 0xff000000u;
+                                let packed_value: unsigned long long = (((unsigned long long)depth_key) << 40) | (((unsigned long long)tie_key) << 32) | ((unsigned long long)out_color);
+                                atomicMin(&((unsigned long long*)packed)[as_u32(py_i) * width + as_u32(px_i)], packed_value);
+                            }
+                        }
+                    }
+                }
+                }
+            }
+            {
+                let area: f32 = (sx_2 - sx_0) * (sy_3 - sy_0) - (sy_2 - sy_0) * (sx_3 - sx_0);
+                if (!(fabsf(area) < 0.00001f)) {
+                let min_x_f: f32 = fmaxf(0.0f, floorf(fminf(sx_0, fminf(sx_2, sx_3))));
+                let max_x_f: f32 = fminf(as_f32(width - 1u), ceilf(fmaxf(sx_0, fmaxf(sx_2, sx_3))));
+                let min_y_f: f32 = fmaxf(0.0f, floorf(fminf(sy_0, fminf(sy_2, sy_3))));
+                let max_y_f: f32 = fminf(as_f32(height - 1u), ceilf(fmaxf(sy_0, fmaxf(sy_2, sy_3))));
+                let min_x_i: int = (int)min_x_f;
+                let max_x_i: int = (int)max_x_f;
+                let min_y_i: int = (int)min_y_f;
+                let max_y_i: int = (int)max_y_f;
+                for (int py_i = min_y_i; py_i <= max_y_i; ++py_i) {
+                    let py: f32 = as_f32(py_i) + 0.5f;
+                    for (int px_i = min_x_i; px_i <= max_x_i; ++px_i) {
+                        let px: f32 = as_f32(px_i) + 0.5f;
+                        let w0: f32 = ((px - sx_2) * (sy_3 - sy_2) - (py - sy_2) * (sx_3 - sx_2)) / area;
+                        let w1: f32 = ((px - sx_3) * (sy_0 - sy_3) - (py - sy_3) * (sx_0 - sx_3)) / area;
+                        let w2: f32 = 1.0f - w0 - w1;
+                        if (w0 >= -0.0001f && w1 >= -0.0001f && w2 >= -0.0001f) {
+                            let pixel_inv_z: f32 = w0 * inv_z_0 + w1 * inv_z_2 + w2 * inv_z_3;
+                            if (pixel_inv_z > 0.0f) {
+                                let pixel_z: f32 = 1.0f / pixel_inv_z;
+                                let depth_norm: f32 = fminf(0.999999f, fmaxf(0.0f, pixel_z / (pixel_z + 512.0f)));
+                                let depth_key: unsigned int = (unsigned int)(depth_norm * 16777214.0f);
+                                let tie_key: unsigned int = (instance_id * 1664525u + 1013904223u) & 255u;
+                                let local_x_hit: f32 = (w0 * lx_over_z_0 + w1 * lx_over_z_2 + w2 * lx_over_z_3) / pixel_inv_z;
+                                let local_y_hit: f32 = (w0 * ly_over_z_0 + w1 * ly_over_z_2 + w2 * ly_over_z_3) / pixel_inv_z;
+                                let checker_x: int = (int)floorf((local_x_hit / (scale.x * 2.0f) + 0.5f) * 8.0f);
+                                let checker_y: int = (int)floorf((local_y_hit / (scale.y * 2.0f) + 0.5f) * 8.0f);
+                                let checker_scale: f32 = (((checker_x + checker_y) & 1) == 0) ? 1.0f : 0.55f;
+                                let b: u32 = as_u32(as_f32(c & 255u) * shade * checker_scale) & 255u;
+                                let g: u32 = as_u32(as_f32((c >> 8u) & 255u) * shade * checker_scale) & 255u;
+                                let r: u32 = as_u32(as_f32((c >> 16u) & 255u) * shade * checker_scale) & 255u;
+                                let out_color: u32 = b | (g << 8u) | (r << 16u) | 0xff000000u;
+                                let packed_value: unsigned long long = (((unsigned long long)depth_key) << 40) | (((unsigned long long)tie_key) << 32) | ((unsigned long long)out_color);
+                                atomicMin(&((unsigned long long*)packed)[as_u32(py_i) * width + as_u32(px_i)], packed_value);
+                            }
+                        }
+                    }
+                }
+                }
+            }
+        return;
+    }
+    float cx[8];
+    float cy[8];
+    float cz[8];
+    float lx[8];
+    float ly[8];
+    float out_cx[8];
+    float out_cy[8];
+    float out_cz[8];
+    float out_lx[8];
+    float out_ly[8];
+    float sx[8];
+    float sy[8];
+    float inv_z[8];
+    float lx_over_z[8];
+    float ly_over_z[8];
+
+    for (int corner_id = 0; corner_id < 4; ++corner_id) {
+        let local_x: f32 = (corner_id == 0 || corner_id == 3) ? -scale.x : scale.x;
+        let local_y: f32 = (corner_id == 0 || corner_id == 1) ? -scale.y : scale.y;
+        let world_x: f32 = pos.x + axis_x_x * local_x + axis_y_x * local_y;
+        let world_y: f32 = pos.y + axis_x_y * local_x + axis_y_y * local_y;
+        let world_z: f32 = pos.z + axis_x_z * local_x + axis_y_z * local_y;
+        let vx: f32 = world_x - cam->origin.x;
+        let vy: f32 = world_y - cam->origin.y;
+        let vz: f32 = world_z - cam->origin.z;
+        cx[corner_id] = vx * cam->right.x + vy * cam->right.y + vz * cam->right.z;
+        cy[corner_id] = vx * cam->up.x + vy * cam->up.y + vz * cam->up.z;
+        cz[corner_id] = vx * cam->forward.x + vy * cam->forward.y + vz * cam->forward.z;
+        lx[corner_id] = local_x;
+        ly[corner_id] = local_y;
+    }
+
+    let near_z: f32 = 0.05f;
+    let in_count: int = 4;
+    let out_count: int = 0;
+    for (int edge_id = 0; edge_id < in_count; ++edge_id) {
+        let prev: int = (edge_id + in_count - 1) % in_count;
+        let curr: int = edge_id;
+        let prev_in: bool = cz[prev] >= near_z;
+        let curr_in: bool = cz[curr] >= near_z;
+        if (prev_in != curr_in) {
+            let denom: f32 = cz[curr] - cz[prev];
+            let t: f32 = (near_z - cz[prev]) / denom;
+            out_cx[out_count] = cx[prev] + (cx[curr] - cx[prev]) * t;
+            out_cy[out_count] = cy[prev] + (cy[curr] - cy[prev]) * t;
+            out_cz[out_count] = near_z;
+            out_lx[out_count] = lx[prev] + (lx[curr] - lx[prev]) * t;
+            out_ly[out_count] = ly[prev] + (ly[curr] - ly[prev]) * t;
+            out_count = out_count + 1;
+        }
+        if (curr_in) {
+            out_cx[out_count] = cx[curr];
+            out_cy[out_count] = cy[curr];
+            out_cz[out_count] = cz[curr];
+            out_lx[out_count] = lx[curr];
+            out_ly[out_count] = ly[curr];
+            out_count = out_count + 1;
+        }
+    }
+    if (out_count < 3) {
+        return;
+    }
+
+    for (int i = 0; i < out_count; ++i) {
+        let invz: f32 = 1.0f / out_cz[i];
+        let clip_x: f32 = out_cx[i] * invz / cam->view.x;
+        let clip_y: f32 = out_cy[i] * invz / cam->view.y;
+        sx[i] = (clip_x * 0.5f + 0.5f) * as_f32(width);
+        sy[i] = (0.5f - clip_y * 0.5f) * as_f32(height);
+        inv_z[i] = invz;
+        lx_over_z[i] = out_lx[i] * invz;
+        ly_over_z[i] = out_ly[i] * invz;
+    }
+
+    for (int tri = 1; tri < out_count - 1; ++tri) {
+        let i0: int = 0;
+        let i1: int = tri;
+        let i2: int = tri + 1;
+        let area: f32 = (sx[i1] - sx[i0]) * (sy[i2] - sy[i0]) - (sy[i1] - sy[i0]) * (sx[i2] - sx[i0]);
+        if (fabsf(area) < 0.00001f) {
+            continue;
+        }
+        let min_x_f: f32 = fmaxf(0.0f, floorf(fminf(sx[i0], fminf(sx[i1], sx[i2]))));
+        let max_x_f: f32 = fminf(as_f32(width - 1u), ceilf(fmaxf(sx[i0], fmaxf(sx[i1], sx[i2]))));
+        let min_y_f: f32 = fmaxf(0.0f, floorf(fminf(sy[i0], fminf(sy[i1], sy[i2]))));
+        let max_y_f: f32 = fminf(as_f32(height - 1u), ceilf(fmaxf(sy[i0], fmaxf(sy[i1], sy[i2]))));
+        let min_x_i: int = (int)min_x_f;
+        let max_x_i: int = (int)max_x_f;
+        let min_y_i: int = (int)min_y_f;
+        let max_y_i: int = (int)max_y_f;
+        for (int py_i = min_y_i; py_i <= max_y_i; ++py_i) {
+            let py: f32 = as_f32(py_i) + 0.5f;
+            for (int px_i = min_x_i; px_i <= max_x_i; ++px_i) {
+                let px: f32 = as_f32(px_i) + 0.5f;
+                let w0: f32 = ((px - sx[i1]) * (sy[i2] - sy[i1]) - (py - sy[i1]) * (sx[i2] - sx[i1])) / area;
+                let w1: f32 = ((px - sx[i2]) * (sy[i0] - sy[i2]) - (py - sy[i2]) * (sx[i0] - sx[i2])) / area;
+                let w2: f32 = 1.0f - w0 - w1;
+                if (w0 >= -0.0001f && w1 >= -0.0001f && w2 >= -0.0001f) {
+                    let pixel_inv_z: f32 = w0 * inv_z[i0] + w1 * inv_z[i1] + w2 * inv_z[i2];
+                    if (pixel_inv_z > 0.0f) {
+                        let pixel_z: f32 = 1.0f / pixel_inv_z;
+                        let depth_norm: f32 = fminf(0.999999f, fmaxf(0.0f, pixel_z / (pixel_z + 512.0f)));
+                        let depth_key: unsigned int = (unsigned int)(depth_norm * 16777214.0f);
+                        let tie_key: unsigned int = (instance_id * 1664525u + 1013904223u) & 255u;
+                        let local_x_hit: f32 = (w0 * lx_over_z[i0] + w1 * lx_over_z[i1] + w2 * lx_over_z[i2]) / pixel_inv_z;
+                        let local_y_hit: f32 = (w0 * ly_over_z[i0] + w1 * ly_over_z[i1] + w2 * ly_over_z[i2]) / pixel_inv_z;
+                        let checker_x: int = (int)floorf((local_x_hit / (scale.x * 2.0f) + 0.5f) * 8.0f);
+                        let checker_y: int = (int)floorf((local_y_hit / (scale.y * 2.0f) + 0.5f) * 8.0f);
+                        let checker_scale: f32 = (((checker_x + checker_y) & 1) == 0) ? 1.0f : 0.55f;
+                        let b: u32 = as_u32(as_f32(c & 255u) * shade * checker_scale) & 255u;
+                        let g: u32 = as_u32(as_f32((c >> 8u) & 255u) * shade * checker_scale) & 255u;
+                        let r: u32 = as_u32(as_f32((c >> 16u) & 255u) * shade * checker_scale) & 255u;
+                        let out_color: u32 = b | (g << 8u) | (r << 16u) | 0xff000000u;
+                        let packed_value: unsigned long long = (((unsigned long long)depth_key) << 40) | (((unsigned long long)tie_key) << 32) | ((unsigned long long)out_color);
+                        atomicMin(&((unsigned long long*)packed)[as_u32(py_i) * width + as_u32(px_i)], packed_value);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// One workgroup of 32 lanes per listed cluster (cluster c holds instances 32c .. 32c + 31).
+// Launched with one group per cluster; groups past the list's length exit at once.
+kernel fn cluster_raster(global u8* packed, u32 width, u32 height, global u8* mesh, global u8* instances, global u8* camera, f32 time, u32 frame, global u8* list, global u8* count) {
+    let slot: u32 = block_id().x;
+    if (slot >= ((unsigned int*)count)[0]) {
+        return;
+    }
+    let instance_id: u32 = ((unsigned int*)list)[slot] * 32u + thread_id().x;
+    let instance_count: u32 = neo_instance_count(instances);
+    if (instance_id >= instance_count || width == 0u || height == 0u) {
+        return;
+    }
+
+    struct NeoStressCamera {
+        float4 origin;
+        float4 right;
+        float4 up;
+        float4 forward;
+        uint4 grid;
+        float4 view;
+        uint4 config;
+    };
+    let cam: NeoStressCamera* = (NeoStressCamera*)camera;
+    let pos: vec3f = neo_instance_position3f(instances, instance_id);
+    let rot: vec4f = neo_instance_rotation4f(instances, instance_id);
+    let scale: vec2f = neo_instance_scale2f(instances, instance_id);
+    // Frustum cull: skip a quad whose bounding sphere lies wholly outside a side plane or behind
+    // the near plane. Conservative, so the frame is the same as without it.
+    {
+        // Squared radius with a margin; squared distances avoid a square root.
+        let r2: f32 = (scale.x * scale.x + scale.y * scale.y) * 1.03f + 0.001f;
+        let ox: f32 = pos.x - cam->origin.x;
+        let oy: f32 = pos.y - cam->origin.y;
+        let oz: f32 = pos.z - cam->origin.z;
+        let vx: f32 = ox * cam->right.x + oy * cam->right.y + oz * cam->right.z;
+        let vy: f32 = ox * cam->up.x + oy * cam->up.y + oz * cam->up.z;
+        let vz: f32 = ox * cam->forward.x + oy * cam->forward.y + oz * cam->forward.z;
+        let tx: f32 = cam->view.x;
+        let ty: f32 = cam->view.y;
+        let dx: f32 = fabsf(vx) - vz * tx;
+        let dy: f32 = fabsf(vy) - vz * ty;
+        let out_x: bool = dx > 0.0f && dx * dx > r2 * (1.0f + tx * tx);
+        let out_y: bool = dy > 0.0f && dy * dy > r2 * (1.0f + ty * ty);
+        let dz: f32 = 0.05f - vz;
+        if (dz > 0.0f && dz * dz > r2) {
+            return;
+        }
+        if (out_x || out_y) {
+            return;
+        }
+    }
+    let c: u32 = neo_instance_color4u8(instances, instance_id);
+    let rx: f32 = rot.x;
+    let ry: f32 = rot.y;
+    let rz: f32 = rot.z;
+    let rw: f32 = rot.w;
+    let axis_x_x: f32 = 1.0f + 2.0f * (-ry * ry - rz * rz);
+    let axis_x_y: f32 = 2.0f * (rw * rz + rx * ry);
+    let axis_x_z: f32 = 2.0f * (-rw * ry + rx * rz);
+    let axis_y_x: f32 = 2.0f * (-rw * rz + rx * ry);
+    let axis_y_y: f32 = 1.0f + 2.0f * (-rx * rx - rz * rz);
+    let axis_y_z: f32 = 2.0f * (rw * rx + ry * rz);
+    let normal_x: f32 = 2.0f * (rw * ry + rz * rx);
+    let normal_y: f32 = 2.0f * (-rw * rx + rz * ry);
+    let normal_z: f32 = 1.0f + 2.0f * (-rx * rx - ry * ry);
+
+    let rel_x: f32 = pos.x - cam->origin.x;
+    let rel_y: f32 = pos.y - cam->origin.y;
+    let rel_z: f32 = pos.z - cam->origin.z;
+    let inv_rel_len: f32 = rsqrtf(fmaxf(0.000001f, rel_x * rel_x + rel_y * rel_y + rel_z * rel_z));
+    let shade: f32 = fmaxf(0.18f, fabsf(normal_x * (-rel_x * inv_rel_len) + normal_y * (-rel_y * inv_rel_len) + normal_z * (-rel_z * inv_rel_len)));
+
+    // Fast path: no corner behind the near plane, so the quad is two triangles (0, 1, 2) and
+    // (0, 2, 3) with the same arithmetic as the clipping path, in registers instead of arrays.
+    let wx0: f32 = pos.x + axis_x_x * -scale.x + axis_y_x * -scale.y;
+    let wy0: f32 = pos.y + axis_x_y * -scale.x + axis_y_y * -scale.y;
+    let wz0: f32 = pos.z + axis_x_z * -scale.x + axis_y_z * -scale.y;
+    let vx0: f32 = wx0 - cam->origin.x;
+    let vy0: f32 = wy0 - cam->origin.y;
+    let vz0: f32 = wz0 - cam->origin.z;
+    let cz0: f32 = vx0 * cam->forward.x + vy0 * cam->forward.y + vz0 * cam->forward.z;
+    let wx1: f32 = pos.x + axis_x_x * scale.x + axis_y_x * -scale.y;
+    let wy1: f32 = pos.y + axis_x_y * scale.x + axis_y_y * -scale.y;
+    let wz1: f32 = pos.z + axis_x_z * scale.x + axis_y_z * -scale.y;
+    let vx1: f32 = wx1 - cam->origin.x;
+    let vy1: f32 = wy1 - cam->origin.y;
+    let vz1: f32 = wz1 - cam->origin.z;
+    let cz1: f32 = vx1 * cam->forward.x + vy1 * cam->forward.y + vz1 * cam->forward.z;
+    let wx2: f32 = pos.x + axis_x_x * scale.x + axis_y_x * scale.y;
+    let wy2: f32 = pos.y + axis_x_y * scale.x + axis_y_y * scale.y;
+    let wz2: f32 = pos.z + axis_x_z * scale.x + axis_y_z * scale.y;
+    let vx2: f32 = wx2 - cam->origin.x;
+    let vy2: f32 = wy2 - cam->origin.y;
+    let vz2: f32 = wz2 - cam->origin.z;
+    let cz2: f32 = vx2 * cam->forward.x + vy2 * cam->forward.y + vz2 * cam->forward.z;
+    let wx3: f32 = pos.x + axis_x_x * -scale.x + axis_y_x * scale.y;
+    let wy3: f32 = pos.y + axis_x_y * -scale.x + axis_y_y * scale.y;
+    let wz3: f32 = pos.z + axis_x_z * -scale.x + axis_y_z * scale.y;
+    let vx3: f32 = wx3 - cam->origin.x;
+    let vy3: f32 = wy3 - cam->origin.y;
+    let vz3: f32 = wz3 - cam->origin.z;
+    let cz3: f32 = vx3 * cam->forward.x + vy3 * cam->forward.y + vz3 * cam->forward.z;
+    if (cz0 >= 0.05f && cz1 >= 0.05f && cz2 >= 0.05f && cz3 >= 0.05f) {
+        let cx0: f32 = vx0 * cam->right.x + vy0 * cam->right.y + vz0 * cam->right.z;
+        let cy0: f32 = vx0 * cam->up.x + vy0 * cam->up.y + vz0 * cam->up.z;
+        let inv_z_0: f32 = 1.0f / cz0;
+        let sx_0: f32 = (cx0 * inv_z_0 / cam->view.x * 0.5f + 0.5f) * as_f32(width);
+        let sy_0: f32 = (0.5f - cy0 * inv_z_0 / cam->view.y * 0.5f) * as_f32(height);
+        let lx_over_z_0: f32 = -scale.x * inv_z_0;
+        let ly_over_z_0: f32 = -scale.y * inv_z_0;
+        let cx1: f32 = vx1 * cam->right.x + vy1 * cam->right.y + vz1 * cam->right.z;
+        let cy1: f32 = vx1 * cam->up.x + vy1 * cam->up.y + vz1 * cam->up.z;
+        let inv_z_1: f32 = 1.0f / cz1;
+        let sx_1: f32 = (cx1 * inv_z_1 / cam->view.x * 0.5f + 0.5f) * as_f32(width);
+        let sy_1: f32 = (0.5f - cy1 * inv_z_1 / cam->view.y * 0.5f) * as_f32(height);
+        let lx_over_z_1: f32 = scale.x * inv_z_1;
+        let ly_over_z_1: f32 = -scale.y * inv_z_1;
+        let cx2: f32 = vx2 * cam->right.x + vy2 * cam->right.y + vz2 * cam->right.z;
+        let cy2: f32 = vx2 * cam->up.x + vy2 * cam->up.y + vz2 * cam->up.z;
+        let inv_z_2: f32 = 1.0f / cz2;
+        let sx_2: f32 = (cx2 * inv_z_2 / cam->view.x * 0.5f + 0.5f) * as_f32(width);
+        let sy_2: f32 = (0.5f - cy2 * inv_z_2 / cam->view.y * 0.5f) * as_f32(height);
+        let lx_over_z_2: f32 = scale.x * inv_z_2;
+        let ly_over_z_2: f32 = scale.y * inv_z_2;
+        let cx3: f32 = vx3 * cam->right.x + vy3 * cam->right.y + vz3 * cam->right.z;
+        let cy3: f32 = vx3 * cam->up.x + vy3 * cam->up.y + vz3 * cam->up.z;
+        let inv_z_3: f32 = 1.0f / cz3;
+        let sx_3: f32 = (cx3 * inv_z_3 / cam->view.x * 0.5f + 0.5f) * as_f32(width);
+        let sy_3: f32 = (0.5f - cy3 * inv_z_3 / cam->view.y * 0.5f) * as_f32(height);
+        let lx_over_z_3: f32 = -scale.x * inv_z_3;
+        let ly_over_z_3: f32 = scale.y * inv_z_3;
+            {
+                let area: f32 = (sx_1 - sx_0) * (sy_2 - sy_0) - (sy_1 - sy_0) * (sx_2 - sx_0);
+                if (!(fabsf(area) < 0.00001f)) {
+                let min_x_f: f32 = fmaxf(0.0f, floorf(fminf(sx_0, fminf(sx_1, sx_2))));
+                let max_x_f: f32 = fminf(as_f32(width - 1u), ceilf(fmaxf(sx_0, fmaxf(sx_1, sx_2))));
+                let min_y_f: f32 = fmaxf(0.0f, floorf(fminf(sy_0, fminf(sy_1, sy_2))));
+                let max_y_f: f32 = fminf(as_f32(height - 1u), ceilf(fmaxf(sy_0, fmaxf(sy_1, sy_2))));
+                let min_x_i: int = (int)min_x_f;
+                let max_x_i: int = (int)max_x_f;
+                let min_y_i: int = (int)min_y_f;
+                let max_y_i: int = (int)max_y_f;
+                for (int py_i = min_y_i; py_i <= max_y_i; ++py_i) {
+                    let py: f32 = as_f32(py_i) + 0.5f;
+                    for (int px_i = min_x_i; px_i <= max_x_i; ++px_i) {
+                        let px: f32 = as_f32(px_i) + 0.5f;
+                        let w0: f32 = ((px - sx_1) * (sy_2 - sy_1) - (py - sy_1) * (sx_2 - sx_1)) / area;
+                        let w1: f32 = ((px - sx_2) * (sy_0 - sy_2) - (py - sy_2) * (sx_0 - sx_2)) / area;
+                        let w2: f32 = 1.0f - w0 - w1;
+                        if (w0 >= -0.0001f && w1 >= -0.0001f && w2 >= -0.0001f) {
+                            let pixel_inv_z: f32 = w0 * inv_z_0 + w1 * inv_z_1 + w2 * inv_z_2;
+                            if (pixel_inv_z > 0.0f) {
+                                let pixel_z: f32 = 1.0f / pixel_inv_z;
+                                let depth_norm: f32 = fminf(0.999999f, fmaxf(0.0f, pixel_z / (pixel_z + 512.0f)));
+                                let depth_key: unsigned int = (unsigned int)(depth_norm * 16777214.0f);
+                                let tie_key: unsigned int = (instance_id * 1664525u + 1013904223u) & 255u;
+                                let local_x_hit: f32 = (w0 * lx_over_z_0 + w1 * lx_over_z_1 + w2 * lx_over_z_2) / pixel_inv_z;
+                                let local_y_hit: f32 = (w0 * ly_over_z_0 + w1 * ly_over_z_1 + w2 * ly_over_z_2) / pixel_inv_z;
+                                let checker_x: int = (int)floorf((local_x_hit / (scale.x * 2.0f) + 0.5f) * 8.0f);
+                                let checker_y: int = (int)floorf((local_y_hit / (scale.y * 2.0f) + 0.5f) * 8.0f);
+                                let checker_scale: f32 = (((checker_x + checker_y) & 1) == 0) ? 1.0f : 0.55f;
+                                let b: u32 = as_u32(as_f32(c & 255u) * shade * checker_scale) & 255u;
+                                let g: u32 = as_u32(as_f32((c >> 8u) & 255u) * shade * checker_scale) & 255u;
+                                let r: u32 = as_u32(as_f32((c >> 16u) & 255u) * shade * checker_scale) & 255u;
+                                let out_color: u32 = b | (g << 8u) | (r << 16u) | 0xff000000u;
+                                let packed_value: unsigned long long = (((unsigned long long)depth_key) << 40) | (((unsigned long long)tie_key) << 32) | ((unsigned long long)out_color);
+                                atomicMin(&((unsigned long long*)packed)[as_u32(py_i) * width + as_u32(px_i)], packed_value);
+                            }
+                        }
+                    }
+                }
+                }
+            }
+            {
+                let area: f32 = (sx_2 - sx_0) * (sy_3 - sy_0) - (sy_2 - sy_0) * (sx_3 - sx_0);
+                if (!(fabsf(area) < 0.00001f)) {
+                let min_x_f: f32 = fmaxf(0.0f, floorf(fminf(sx_0, fminf(sx_2, sx_3))));
+                let max_x_f: f32 = fminf(as_f32(width - 1u), ceilf(fmaxf(sx_0, fmaxf(sx_2, sx_3))));
+                let min_y_f: f32 = fmaxf(0.0f, floorf(fminf(sy_0, fminf(sy_2, sy_3))));
+                let max_y_f: f32 = fminf(as_f32(height - 1u), ceilf(fmaxf(sy_0, fmaxf(sy_2, sy_3))));
+                let min_x_i: int = (int)min_x_f;
+                let max_x_i: int = (int)max_x_f;
+                let min_y_i: int = (int)min_y_f;
+                let max_y_i: int = (int)max_y_f;
+                for (int py_i = min_y_i; py_i <= max_y_i; ++py_i) {
+                    let py: f32 = as_f32(py_i) + 0.5f;
+                    for (int px_i = min_x_i; px_i <= max_x_i; ++px_i) {
+                        let px: f32 = as_f32(px_i) + 0.5f;
+                        let w0: f32 = ((px - sx_2) * (sy_3 - sy_2) - (py - sy_2) * (sx_3 - sx_2)) / area;
+                        let w1: f32 = ((px - sx_3) * (sy_0 - sy_3) - (py - sy_3) * (sx_0 - sx_3)) / area;
+                        let w2: f32 = 1.0f - w0 - w1;
+                        if (w0 >= -0.0001f && w1 >= -0.0001f && w2 >= -0.0001f) {
+                            let pixel_inv_z: f32 = w0 * inv_z_0 + w1 * inv_z_2 + w2 * inv_z_3;
+                            if (pixel_inv_z > 0.0f) {
+                                let pixel_z: f32 = 1.0f / pixel_inv_z;
+                                let depth_norm: f32 = fminf(0.999999f, fmaxf(0.0f, pixel_z / (pixel_z + 512.0f)));
+                                let depth_key: unsigned int = (unsigned int)(depth_norm * 16777214.0f);
+                                let tie_key: unsigned int = (instance_id * 1664525u + 1013904223u) & 255u;
+                                let local_x_hit: f32 = (w0 * lx_over_z_0 + w1 * lx_over_z_2 + w2 * lx_over_z_3) / pixel_inv_z;
+                                let local_y_hit: f32 = (w0 * ly_over_z_0 + w1 * ly_over_z_2 + w2 * ly_over_z_3) / pixel_inv_z;
+                                let checker_x: int = (int)floorf((local_x_hit / (scale.x * 2.0f) + 0.5f) * 8.0f);
+                                let checker_y: int = (int)floorf((local_y_hit / (scale.y * 2.0f) + 0.5f) * 8.0f);
+                                let checker_scale: f32 = (((checker_x + checker_y) & 1) == 0) ? 1.0f : 0.55f;
+                                let b: u32 = as_u32(as_f32(c & 255u) * shade * checker_scale) & 255u;
+                                let g: u32 = as_u32(as_f32((c >> 8u) & 255u) * shade * checker_scale) & 255u;
+                                let r: u32 = as_u32(as_f32((c >> 16u) & 255u) * shade * checker_scale) & 255u;
+                                let out_color: u32 = b | (g << 8u) | (r << 16u) | 0xff000000u;
+                                let packed_value: unsigned long long = (((unsigned long long)depth_key) << 40) | (((unsigned long long)tie_key) << 32) | ((unsigned long long)out_color);
+                                atomicMin(&((unsigned long long*)packed)[as_u32(py_i) * width + as_u32(px_i)], packed_value);
+                            }
+                        }
+                    }
+                }
+                }
+            }
+        return;
+    }
+    float cx[8];
+    float cy[8];
+    float cz[8];
+    float lx[8];
+    float ly[8];
+    float out_cx[8];
+    float out_cy[8];
+    float out_cz[8];
+    float out_lx[8];
+    float out_ly[8];
+    float sx[8];
+    float sy[8];
+    float inv_z[8];
+    float lx_over_z[8];
+    float ly_over_z[8];
+
+    for (int corner_id = 0; corner_id < 4; ++corner_id) {
+        let local_x: f32 = (corner_id == 0 || corner_id == 3) ? -scale.x : scale.x;
+        let local_y: f32 = (corner_id == 0 || corner_id == 1) ? -scale.y : scale.y;
+        let world_x: f32 = pos.x + axis_x_x * local_x + axis_y_x * local_y;
+        let world_y: f32 = pos.y + axis_x_y * local_x + axis_y_y * local_y;
+        let world_z: f32 = pos.z + axis_x_z * local_x + axis_y_z * local_y;
+        let vx: f32 = world_x - cam->origin.x;
+        let vy: f32 = world_y - cam->origin.y;
+        let vz: f32 = world_z - cam->origin.z;
+        cx[corner_id] = vx * cam->right.x + vy * cam->right.y + vz * cam->right.z;
+        cy[corner_id] = vx * cam->up.x + vy * cam->up.y + vz * cam->up.z;
+        cz[corner_id] = vx * cam->forward.x + vy * cam->forward.y + vz * cam->forward.z;
+        lx[corner_id] = local_x;
+        ly[corner_id] = local_y;
+    }
+
+    let near_z: f32 = 0.05f;
+    let in_count: int = 4;
+    let out_count: int = 0;
+    for (int edge_id = 0; edge_id < in_count; ++edge_id) {
+        let prev: int = (edge_id + in_count - 1) % in_count;
+        let curr: int = edge_id;
+        let prev_in: bool = cz[prev] >= near_z;
+        let curr_in: bool = cz[curr] >= near_z;
+        if (prev_in != curr_in) {
+            let denom: f32 = cz[curr] - cz[prev];
+            let t: f32 = (near_z - cz[prev]) / denom;
+            out_cx[out_count] = cx[prev] + (cx[curr] - cx[prev]) * t;
+            out_cy[out_count] = cy[prev] + (cy[curr] - cy[prev]) * t;
+            out_cz[out_count] = near_z;
+            out_lx[out_count] = lx[prev] + (lx[curr] - lx[prev]) * t;
+            out_ly[out_count] = ly[prev] + (ly[curr] - ly[prev]) * t;
+            out_count = out_count + 1;
+        }
+        if (curr_in) {
+            out_cx[out_count] = cx[curr];
+            out_cy[out_count] = cy[curr];
+            out_cz[out_count] = cz[curr];
+            out_lx[out_count] = lx[curr];
+            out_ly[out_count] = ly[curr];
+            out_count = out_count + 1;
+        }
+    }
+    if (out_count < 3) {
+        return;
+    }
+
+    for (int i = 0; i < out_count; ++i) {
+        let invz: f32 = 1.0f / out_cz[i];
+        let clip_x: f32 = out_cx[i] * invz / cam->view.x;
+        let clip_y: f32 = out_cy[i] * invz / cam->view.y;
+        sx[i] = (clip_x * 0.5f + 0.5f) * as_f32(width);
+        sy[i] = (0.5f - clip_y * 0.5f) * as_f32(height);
+        inv_z[i] = invz;
+        lx_over_z[i] = out_lx[i] * invz;
+        ly_over_z[i] = out_ly[i] * invz;
+    }
+
+    for (int tri = 1; tri < out_count - 1; ++tri) {
+        let i0: int = 0;
+        let i1: int = tri;
+        let i2: int = tri + 1;
+        let area: f32 = (sx[i1] - sx[i0]) * (sy[i2] - sy[i0]) - (sy[i1] - sy[i0]) * (sx[i2] - sx[i0]);
+        if (fabsf(area) < 0.00001f) {
+            continue;
+        }
+        let min_x_f: f32 = fmaxf(0.0f, floorf(fminf(sx[i0], fminf(sx[i1], sx[i2]))));
+        let max_x_f: f32 = fminf(as_f32(width - 1u), ceilf(fmaxf(sx[i0], fmaxf(sx[i1], sx[i2]))));
+        let min_y_f: f32 = fmaxf(0.0f, floorf(fminf(sy[i0], fminf(sy[i1], sy[i2]))));
+        let max_y_f: f32 = fminf(as_f32(height - 1u), ceilf(fmaxf(sy[i0], fmaxf(sy[i1], sy[i2]))));
+        let min_x_i: int = (int)min_x_f;
+        let max_x_i: int = (int)max_x_f;
+        let min_y_i: int = (int)min_y_f;
+        let max_y_i: int = (int)max_y_f;
+        for (int py_i = min_y_i; py_i <= max_y_i; ++py_i) {
+            let py: f32 = as_f32(py_i) + 0.5f;
+            for (int px_i = min_x_i; px_i <= max_x_i; ++px_i) {
+                let px: f32 = as_f32(px_i) + 0.5f;
+                let w0: f32 = ((px - sx[i1]) * (sy[i2] - sy[i1]) - (py - sy[i1]) * (sx[i2] - sx[i1])) / area;
+                let w1: f32 = ((px - sx[i2]) * (sy[i0] - sy[i2]) - (py - sy[i2]) * (sx[i0] - sx[i2])) / area;
+                let w2: f32 = 1.0f - w0 - w1;
+                if (w0 >= -0.0001f && w1 >= -0.0001f && w2 >= -0.0001f) {
+                    let pixel_inv_z: f32 = w0 * inv_z[i0] + w1 * inv_z[i1] + w2 * inv_z[i2];
+                    if (pixel_inv_z > 0.0f) {
+                        let pixel_z: f32 = 1.0f / pixel_inv_z;
+                        let depth_norm: f32 = fminf(0.999999f, fmaxf(0.0f, pixel_z / (pixel_z + 512.0f)));
+                        let depth_key: unsigned int = (unsigned int)(depth_norm * 16777214.0f);
+                        let tie_key: unsigned int = (instance_id * 1664525u + 1013904223u) & 255u;
+                        let local_x_hit: f32 = (w0 * lx_over_z[i0] + w1 * lx_over_z[i1] + w2 * lx_over_z[i2]) / pixel_inv_z;
+                        let local_y_hit: f32 = (w0 * ly_over_z[i0] + w1 * ly_over_z[i1] + w2 * ly_over_z[i2]) / pixel_inv_z;
+                        let checker_x: int = (int)floorf((local_x_hit / (scale.x * 2.0f) + 0.5f) * 8.0f);
+                        let checker_y: int = (int)floorf((local_y_hit / (scale.y * 2.0f) + 0.5f) * 8.0f);
+                        let checker_scale: f32 = (((checker_x + checker_y) & 1) == 0) ? 1.0f : 0.55f;
+                        let b: u32 = as_u32(as_f32(c & 255u) * shade * checker_scale) & 255u;
+                        let g: u32 = as_u32(as_f32((c >> 8u) & 255u) * shade * checker_scale) & 255u;
+                        let r: u32 = as_u32(as_f32((c >> 16u) & 255u) * shade * checker_scale) & 255u;
+                        let out_color: u32 = b | (g << 8u) | (r << 16u) | 0xff000000u;
+                        let packed_value: unsigned long long = (((unsigned long long)depth_key) << 40) | (((unsigned long long)tie_key) << 32) | ((unsigned long long)out_color);
+                        atomicMin(&((unsigned long long*)packed)[as_u32(py_i) * width + as_u32(px_i)], packed_value);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Hierarchical depth: the farthest depth key (bits 40..63 of a packed pixel) in each 16 x 16
+// pixel tile. An empty pixel holds the clear value, whose key 0xffffff is farther than any
+// fragment's, so a tile with a gap never occludes anything.
+kernel fn hiz_build(global u8* packed, global u8* hiz, u32 width, u32 height) {
+    let tx: u32 = block_id().x * block_dim().x + thread_id().x;
+    let ty: u32 = block_id().y * block_dim().y + thread_id().y;
+    let tw: u32 = (width + 15u) / 16u;
+    let th: u32 = (height + 15u) / 16u;
+    if (tx >= tw || ty >= th) {
+        return;
+    }
+    let x1: u32 = min(tx * 16u + 16u, width);
+    let y1: u32 = min(ty * 16u + 16u, height);
+    let m: u32 = 0u;
+    for (unsigned int y = ty * 16u; y < y1; ++y) {
+        for (unsigned int x = tx * 16u; x < x1; ++x) {
+            let p: unsigned long long = ((unsigned long long*)packed)[y * width + x];
+            m = max(m, (unsigned int)(p >> 40));
+        }
+    }
+    ((unsigned int*)hiz)[ty * tw + tx] = m;
+}
+
+// Culls clusters against the view frustum and the depth tiles, by their bounding spheres
+// (center xyz, radius). mode 0: list the clusters visible last frame that are in the frustum.
+// mode 1: list the other clusters in the frustum that the tiles do not hide. mode 2: record
+// which clusters the final tiles leave visible, for the next frame.
+// A cluster is hidden only when the nearest point of its sphere is farther than every tile it
+// can touch, so culling never changes the frame.
+kernel fn cluster_cull(global u8* clusters, global u8* hiz, global u8* visible, global u8* list, global u8* count, global u8* camera, u32 width, u32 height, u32 cluster_count, u32 mode) {
+    let cid: u32 = block_id().x * block_dim().x + thread_id().x;
+    if (cid >= cluster_count) {
+        return;
+    }
+    struct NeoStressCamera {
+        float4 origin;
+        float4 right;
+        float4 up;
+        float4 forward;
+        uint4 grid;
+        float4 view;
+        uint4 config;
+    };
+    let cam: NeoStressCamera* = (NeoStressCamera*)camera;
+    let sp: float* = (float*)clusters;
+    let r: f32 = sp[cid * 4u + 3u];
+    let ox: f32 = sp[cid * 4u] - cam->origin.x;
+    let oy: f32 = sp[cid * 4u + 1u] - cam->origin.y;
+    let oz: f32 = sp[cid * 4u + 2u] - cam->origin.z;
+    let vx: f32 = ox * cam->right.x + oy * cam->right.y + oz * cam->right.z;
+    let vy: f32 = ox * cam->up.x + oy * cam->up.y + oz * cam->up.z;
+    let vz: f32 = ox * cam->forward.x + oy * cam->forward.y + oz * cam->forward.z;
+    let tx: f32 = cam->view.x;
+    let ty: f32 = cam->view.y;
+    let r2: f32 = r * r * 1.03f + 0.001f;
+    let dx: f32 = fabsf(vx) - vz * tx;
+    let dy: f32 = fabsf(vy) - vz * ty;
+    let dz: f32 = 0.05f - vz;
+    let in_frustum: bool = true;
+    if (dx > 0.0f && dx * dx > r2 * (1.0f + tx * tx)) {
+        in_frustum = false;
+    }
+    if (dy > 0.0f && dy * dy > r2 * (1.0f + ty * ty)) {
+        in_frustum = false;
+    }
+    if (dz > 0.0f && dz * dz > r2) {
+        in_frustum = false;
+    }
+    let was: bool = ((unsigned int*)visible)[cid] != 0u;
+    let hidden: bool = false;
+    let zn: f32 = vz - r;
+    if (mode != 0u && in_frustum && zn > 0.06f) {
+        // Conservative screen rectangle of the sphere, one pixel wider on each side.
+        let zf: f32 = vz + r;
+        let ax: f32 = vx + r;
+        let bx: f32 = vx - r;
+        let ay: f32 = vy + r;
+        let by: f32 = vy - r;
+        let x_hi: f32 = ax / (ax >= 0.0f ? zn : zf);
+        let x_lo: f32 = bx / (bx >= 0.0f ? zf : zn);
+        let y_hi: f32 = ay / (ay >= 0.0f ? zn : zf);
+        let y_lo: f32 = by / (by >= 0.0f ? zf : zn);
+        let wf: f32 = as_f32(width);
+        let hf: f32 = as_f32(height);
+        let px0: f32 = fmaxf(0.0f, floorf((x_lo / tx * 0.5f + 0.5f) * wf) - 1.0f);
+        let px1: f32 = fminf(wf - 1.0f, ceilf((x_hi / tx * 0.5f + 0.5f) * wf) + 1.0f);
+        let py0: f32 = fmaxf(0.0f, floorf((0.5f - y_hi / ty * 0.5f) * hf) - 1.0f);
+        let py1: f32 = fminf(hf - 1.0f, ceilf((0.5f - y_lo / ty * 0.5f) * hf) + 1.0f);
+        if (px0 <= px1 && py0 <= py1) {
+            let t0x: u32 = (unsigned int)px0 / 16u;
+            let t1x: u32 = (unsigned int)px1 / 16u;
+            let t0y: u32 = (unsigned int)py0 / 16u;
+            let t1y: u32 = (unsigned int)py1 / 16u;
+            if ((t1x - t0x + 1u) * (t1y - t0y + 1u) <= 64u) {
+                let tw: u32 = (width + 15u) / 16u;
+                let m: u32 = 0u;
+                for (unsigned int y = t0y; y <= t1y; ++y) {
+                    for (unsigned int x = t0x; x <= t1x; ++x) {
+                        m = max(m, ((unsigned int*)hiz)[y * tw + x]);
+                    }
+                }
+                let z: f32 = zn * 0.999f;
+                let depth_norm: f32 = fminf(0.999999f, fmaxf(0.0f, z / (z + 512.0f)));
+                let key: u32 = (unsigned int)(depth_norm * 16777214.0f);
+                hidden = key > m;
+            }
+        }
+    }
+    if (mode == 2u) {
+        ((unsigned int*)visible)[cid] = (in_frustum && !hidden) ? 1u : 0u;
+    }
+    if (mode == 0u && was && in_frustum || mode == 1u && !was && in_frustum && !hidden) {
+        let at: u32 = atomicAdd(&((unsigned int*)count)[0], 1u);
+        ((unsigned int*)list)[at] = cid;
+    }
+}
