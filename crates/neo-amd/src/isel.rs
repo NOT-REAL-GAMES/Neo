@@ -165,7 +165,10 @@ pub fn compile(f: &Func) -> R<Kernel> {
 }
 
 pub fn compile_for(f: &Func, target: Target) -> R<Kernel> {
-    let f = &crate::opt::cse(f);
+    let f = &crate::opt::licm(&crate::opt::cse(f));
+    if std::env::var_os("NEO_DUMP_IR").is_some() {
+        eprintln!("{f}");
+    }
     match compile_with(f, target, false) {
         Err(e) if e.contains("out of scalar registers") => compile_with(f, target, true),
         r => r,
