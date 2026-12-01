@@ -1,3 +1,6 @@
+// Windows-only: built on Direct3D 12 interop. Elsewhere the crate is empty.
+#![cfg(windows)]
+
 use std::{
     collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},

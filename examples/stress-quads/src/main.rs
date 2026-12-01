@@ -1,14 +1,10 @@
-use neo_app::{InteropFallback, NeoApp, Presenter};
+// This program presents through Direct3D 12, so it only runs on Windows. Elsewhere it builds
+// as a stub that says so, which keeps `cargo build` at the workspace root working on Linux.
+#[cfg(windows)]
+include!("app.rs");
 
-fn main() -> anyhow::Result<()> {
-    NeoApp::new()
-        .window("Neo Quad Stress", 3440, 1369)
-        .presenter(Presenter::D3d12Interop)
-        .interop_fallback(InteropFallback::Fail)
-        .kernel("image", "examples/stress-quads/million_quads.neo")
-        .target_fps(240.0)
-        .max_inflight(8)
-        .present_ring(8)
-        .hot_reload(false)
-        .run()
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("stress-quads needs Windows: it presents through Direct3D 12.");
+    std::process::exit(1);
 }

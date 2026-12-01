@@ -4,7 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[dependencies]
+# Windows-only (Direct3D 12 presentation): elsewhere the crate builds as an empty stub.
+[target.'cfg(windows)'.dependencies]
 anyhow.workspace = true
 neo-app = { workspace = true, default-features = false }
 
