@@ -250,14 +250,25 @@ impl Asm {
         self.words.push((125 << 25) | offset);
     }
 
+    /// `s_load_dword*` at `sbase` + `soffset` (an SGPR) + `offset`.
+    pub fn smem_soff(&mut self, name: &str, sdata: u32, sbase: u32, soffset: u32, offset: u32) {
+        let op = op_in(ops::SMEM, name, "SMEM");
+        assert!(sbase % 2 == 0, "SMEM base must be an even SGPR");
+        assert!(offset < (1 << 20), "SMEM offset too large");
+        self.words
+            .push((0b111101 << 26) | (op << 18) | (sdata << 6) | (sbase >> 1));
+        self.words.push((soffset << 25) | offset);
+    }
+
     // ---- vector ALU ----
 
     pub fn vop1(&mut self, name: &str, dst: Opnd, a: Opnd) {
         check_name(name);
         let op = op_in(ops::VOP1, name, "VOP1");
         let (s0, l0) = a.src();
-        self.words
-            .push((0b0111111 << 25) | (dst.vgpr() << 17) | (op << 9) | s0);
+        // v_readfirstlane_b32 writes an SGPR through the vdst field.
+        let d = if name.starts_with("v_readfirstlane") { dst.sdst() } else { dst.vgpr() };
+        self.words.push((0b0111111 << 25) | (d << 17) | (op << 9) | s0);
         self.push_lit(&[l0]);
     }
 

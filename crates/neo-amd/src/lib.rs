@@ -10,6 +10,7 @@ pub mod kernel;
 pub mod llvm;
 pub mod oracle;
 pub mod stress;
+pub mod uniform;
 
 /// GFX10 opcode numbers, generated from LLVM 21 by tools/gen_ops.py.
 pub(crate) mod ops;

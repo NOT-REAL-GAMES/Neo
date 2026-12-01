@@ -36,6 +36,8 @@ enum MI {
     Sop2(&'static str, MO, MO, MO),
     Sop1(&'static str, MO, MO),
     Smem(&'static str, VR, u32),
+    /// Scalar load from a buffer: name, sdst, base pair, SGPR offset (or none), imm offset
+    Sload(&'static str, VR, VR, Option<VR>, u32),
     Vop1(&'static str, MO, MO),
     Vop2(&'static str, MO, MO, MO),
     Vop3(&'static str, MO, Vec<MO>, u32),
@@ -73,6 +75,7 @@ impl MI {
             MI::Sop2(_, d, a, b) | MI::Vop2(_, d, a, b) => (rs(&[*d]), rs(&[*a, *b])),
             MI::Sop1(_, d, a) | MI::Vop1(_, d, a) => (rs(&[*d]), rs(&[*a])),
             MI::Smem(_, d, _) => (vec![*d], vec![]),
+            MI::Sload(_, d, b, o, _) => (vec![*d], [Some(*b), *o].into_iter().flatten().collect()),
             MI::Vop3(_, d, s, _) => (rs(&[*d]), rs(s)),
             MI::Vop3b(_, d, sd, s) => (rs(&[*d, *sd]), rs(s)),
             MI::Gload(_, d, a, s, _) => (rs(&[*d]), [rs(&[*a]), vec![*s]].concat()),
@@ -134,6 +137,13 @@ struct Sel<'f> {
     regions: Vec<Region>,
     loops: Vec<LoopCx>,
     next_label: u32,
+    uni: crate::uniform::Uniformity,
+    /// ReadVars whose uses all come before the next write of the variable: they use the
+    /// variable's register directly instead of a copy.
+    direct: HashSet<Val>,
+    var_regs: HashSet<VR>,
+    /// Keep every variable in VGPRs (the fallback when SGPRs run out).
+    no_svars: bool,
 }
 
 type R<T> = Result<T, String>;
@@ -153,7 +163,18 @@ pub fn compile(f: &Func) -> R<Kernel> {
 }
 
 pub fn compile_for(f: &Func, target: Target) -> R<Kernel> {
+    match compile_with(f, target, false) {
+        Err(e) if e.contains("out of scalar registers") => compile_with(f, target, true),
+        r => r,
+    }
+}
+
+fn compile_with(f: &Func, target: Target, no_svars: bool) -> R<Kernel> {
     let mut s = Sel {
+        uni: crate::uniform::Uniformity::analyze(f),
+        direct: HashSet::new(),
+        var_regs: HashSet::new(),
+        no_svars,
         f,
         mi: vec![],
         vrs: vec![],
@@ -167,6 +188,9 @@ pub fn compile_for(f: &Func, target: Target) -> R<Kernel> {
         next_label: 0,
     };
     count_uses(&f.body, &mut s.uses);
+    if std::env::var_os("NEO_NO_DIRECT").is_none() {
+        direct_reads(&f.body, &s.uses, &mut s.direct);
+    }
     if target == Target::Rdna4 {
         // GFX11+ pass the thread ids packed in v0 (10 bits each); GFX10 passes v0, v1, v2.
         let v = |n| MO::P(V(n));
@@ -202,6 +226,60 @@ pub fn compile_for(f: &Func, target: Target) -> R<Kernel> {
         params_bytes: f.params_bytes,
         params: f.params.clone(),
     })
+}
+
+/// Uses of `v` in `n` (operands, recursively), and whether `n` writes `var`.
+fn uses_writes(n: &Node, v: Val, var: Var) -> (u32, bool) {
+    let mut m = HashMap::new();
+    count_uses(std::slice::from_ref(n), &mut m);
+    (m.get(&v).copied().unwrap_or(0), writes(n, var))
+}
+
+fn writes(n: &Node, var: Var) -> bool {
+    match n {
+        Node::WriteVar(w, _) => *w == var,
+        Node::If { then, els, .. } => then.iter().chain(els).any(|n| writes(n, var)),
+        Node::Loop { body, latch } => body.iter().chain(latch).any(|n| writes(n, var)),
+        _ => false,
+    }
+}
+
+fn direct_reads(nodes: &[Node], uses: &HashMap<Val, u32>, out: &mut HashSet<Val>) {
+    for (i, n) in nodes.iter().enumerate() {
+        match n {
+            Node::Def(v, Op::ReadVar(var)) => {
+                let total = uses.get(v).copied().unwrap_or(0);
+                let mut found = 0;
+                for m in &nodes[i + 1..] {
+                    if found == total {
+                        break;
+                    }
+                    let (u, w) = uses_writes(m, *v, *var);
+                    if w {
+                        // `var = f(v)` reads v before writing; anything else that writes var
+                        // must come after the last use.
+                        if matches!(m, Node::WriteVar(..)) {
+                            found += u;
+                        }
+                        break;
+                    }
+                    found += u;
+                }
+                if found == total {
+                    out.insert(*v);
+                }
+            }
+            Node::If { then, els, .. } => {
+                direct_reads(then, uses, out);
+                direct_reads(els, uses, out);
+            }
+            Node::Loop { body, latch } => {
+                direct_reads(body, uses, out);
+                direct_reads(latch, uses, out);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn count_uses(nodes: &[Node], u: &mut HashMap<Val, u32>) {
@@ -510,6 +588,33 @@ impl Sel<'_> {
                 self.mi.push(MI::Ds(name, Some(MO::R(d)), addr, None, imm));
                 Loc::V(d)
             }
+            Op::Load(p)
+                if self.uni.val(*p)
+                    && self.uni.read_only_ptr(*p)
+                    && matches!(self.f.ty(*p).pointee(), Some(Ty::I32 | Ty::U32 | Ty::F32))
+                    && matches!(self.get(*p), Loc::Ptr(_, ref o) if o.uniform()) =>
+            {
+                // Same address in every lane, from a buffer this kernel never writes.
+                let Loc::Ptr(base, off) = self.get(*p) else { unreachable!() };
+                let d = self.sreg();
+                let (soff, imm) = match *off {
+                    Loc::Imm(k, _) if k < (1 << 20) => (None, k),
+                    o => {
+                        let m = self.mo(&o)?;
+                        let r = match m {
+                            MO::R(r) => r,
+                            MO::P(_) => {
+                                let r = self.sreg();
+                                self.mi.push(MI::Sop1("s_mov_b32", MO::R(r), m));
+                                r
+                            }
+                        };
+                        (Some(r), 0)
+                    }
+                };
+                self.mi.push(MI::Sload("s_load_dword", d, base, soff, imm));
+                Loc::S(d)
+            }
             Op::Load(p) => {
                 let elem = self.f.ty(*p).pointee().cloned().unwrap();
                 let name = match elem {
@@ -521,6 +626,20 @@ impl Sel<'_> {
                 let d = self.vreg();
                 self.mi.push(MI::Gload(name, MO::R(d), vaddr, base, imm));
                 Loc::V(d)
+            }
+            Op::ReadVar(var) if self.direct.contains(&v) => {
+                let r = self.var_reg(*var);
+                match self.vrs[r.0 as usize].0 {
+                    Cls::V => Loc::V(r),
+                    Cls::S if self.f.vars[var.0 as usize].1 == Ty::Bool => Loc::Mask(r),
+                    Cls::S => Loc::S(r),
+                }
+            }
+            Op::ReadVar(var) if self.svar(*var) => {
+                let r = self.var_reg(*var);
+                let d = self.sreg();
+                self.mi.push(MI::Sop1("s_mov_b32", MO::R(d), MO::R(r)));
+                Loc::S(d)
             }
             Op::ReadVar(var) => {
                 let r = self.var_reg(*var);
@@ -574,20 +693,79 @@ impl Sel<'_> {
                 }
             }
         };
+        // A value that merely forwards a variable's register (x + 0, a same-size cast, a pointer
+        // offset) must not see the variable's later writes: copy it, unless it is a direct read.
+        let l = if matches!(op, Op::ReadVar(_)) { l } else { self.unalias(l)? };
         self.loc.insert(v, l);
         Ok(())
+    }
+
+    /// For `var = v` where `v` is used only here and was just computed by a single-result ALU
+    /// instruction into a temporary of the variable's class: make that instruction write the
+    /// variable instead of copying.
+    fn retarget(&mut self, v: Val, l: &Loc, r: VR) -> bool {
+        let t = match l {
+            Loc::V(t) | Loc::S(t) => *t,
+            _ => return false,
+        };
+        if self.var_regs.contains(&t)
+            || self.vrs[t.0 as usize] != self.vrs[r.0 as usize]
+            || self.uses.get(&v).copied().unwrap_or(0) != 1
+        {
+            return false;
+        }
+        let shared = self.loc.iter().any(|(k, x)| *k != v && loc_regs(x).contains(&t));
+        if shared {
+            return false;
+        }
+        let rr = MO::R(r);
+        match self.mi.last_mut() {
+            Some(MI::Vop1(_, d, _) | MI::Vop2(_, d, _, _) | MI::Vop3(_, d, _, _) | MI::Sop1(_, d, _) | MI::Sop2(_, d, _, _))
+                if *d == MO::R(t) =>
+            {
+                *d = rr;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn unalias(&mut self, l: Loc) -> R<Loc> {
+        Ok(match l {
+            Loc::V(r) if self.var_regs.contains(&r) => {
+                let d = self.vreg();
+                self.mi.push(MI::Vop1("v_mov_b32", MO::R(d), MO::R(r)));
+                Loc::V(d)
+            }
+            Loc::S(r) | Loc::Mask(r) if self.var_regs.contains(&r) => {
+                let d = self.sreg();
+                self.mi.push(MI::Sop1("s_mov_b32", MO::R(d), MO::R(r)));
+                if matches!(l, Loc::S(_)) { Loc::S(d) } else { Loc::Mask(d) }
+            }
+            Loc::Ptr(b, o) => Loc::Ptr(b, Box::new(self.unalias(*o)?)),
+            Loc::Lds(o) => Loc::Lds(Box::new(self.unalias(*o)?)),
+            l => l,
+        })
+    }
+
+    /// A non-bool variable kept in an SGPR (uniform).
+    fn svar(&self, var: Var) -> bool {
+        self.f.vars[var.0 as usize].1 != Ty::Bool && !self.no_svars && self.uni.vars.contains(&var)
     }
 
     fn var_reg(&mut self, var: Var) -> VR {
         if let Some(r) = self.vars.get(&var) {
             return *r;
         }
-        let r = if self.f.vars[var.0 as usize].1 == Ty::Bool {
+        let r = if self.f.vars[var.0 as usize].1 == Ty::Bool
+            || (!self.no_svars && self.uni.vars.contains(&var))
+        {
             self.sreg()
         } else {
             self.vreg()
         };
         self.vars.insert(var, r);
+        self.var_regs.insert(r);
         r
     }
 
@@ -1044,7 +1222,18 @@ impl Sel<'_> {
             Node::WriteVar(var, v) => {
                 let r = self.var_reg(*var);
                 let l = self.get(*v);
-                if self.vrs[r.0 as usize].0 == Cls::S {
+                if self.retarget(*v, &l, r) {
+                    // The value's instruction now writes the variable directly.
+                } else if self.svar(*var) {
+                    // Uniform variable: every active lane writes the same value.
+                    if l.uniform() {
+                        let s = self.mo(&l)?;
+                        self.mi.push(MI::Sop1("s_mov_b32", MO::R(r), s));
+                    } else {
+                        let s = self.mo(&l)?;
+                        self.mi.push(MI::Vop1("v_readfirstlane_b32", MO::R(r), s));
+                    }
+                } else if self.vrs[r.0 as usize].0 == Cls::S {
                     // Lane-mask variable: replace only the active lanes' bits.
                     let m = self.mask(&l)?;
                     let (t1, t2) = (self.sreg(), self.sreg());
@@ -1133,6 +1322,15 @@ impl Sel<'_> {
     }
 }
 
+fn loc_regs(l: &Loc) -> Vec<VR> {
+    match l {
+        Loc::S(r) | Loc::V(r) | Loc::Mask(r) => vec![*r],
+        Loc::Ptr(b, o) => [vec![*b], loc_regs(o)].concat(),
+        Loc::Lds(o) => loc_regs(o),
+        _ => vec![],
+    }
+}
+
 /// The location of a VGPR operand (`in_vgpr` may return a fixed register such as a thread id).
 fn mo_loc(m: MO) -> Loc {
     match m {
@@ -1196,7 +1394,7 @@ fn insert_waits(mi: Vec<MI>) -> Vec<MI> {
             }
         }
         match &m {
-            MI::Smem(_, d, _) => {
+            MI::Smem(_, d, _) | MI::Sload(_, d, ..) => {
                 lgkm.insert(*d);
             }
             MI::Gload(_, MO::R(d), ..) | MI::Gatomic(_, MO::R(d), ..) => {
@@ -1235,6 +1433,30 @@ fn allocate(mi: &[MI], vrs: &[(Cls, u8)]) -> R<(Vec<u32>, u32, u32)> {
             let k = r.0 as usize;
             start[k] = start[k].min(i);
             end[k] = end[k].max(i);
+        }
+    }
+    // A memory result lands whenever the memory system returns it, so its register stays
+    // reserved until the wait that covers it, even if the value is never read.
+    let (mut next_vm, mut next_lgkm) = (mi.len(), mi.len());
+    for i in (0..mi.len()).rev() {
+        let d = match &mi[i] {
+            MI::Wait { vm, lgkm } => {
+                if *vm {
+                    next_vm = i;
+                }
+                if *lgkm {
+                    next_lgkm = i;
+                }
+                continue;
+            }
+            MI::Gload(_, MO::R(d), ..) | MI::Gatomic(_, MO::R(d), ..) => Some((*d, next_vm)),
+            MI::Ds(_, Some(MO::R(d)), ..) => Some((*d, next_lgkm)),
+            MI::Smem(_, d, _) | MI::Sload(_, d, ..) => Some((*d, next_lgkm)),
+            _ => None,
+        };
+        if let Some((d, w)) = d {
+            let k = d.0 as usize;
+            end[k] = end[k].max(w);
         }
     }
     loop {
@@ -1327,7 +1549,7 @@ impl Phys<'_> {
         };
         match m {
             MI::Sop2(_, d, ..) | MI::Sop1(_, d, _) => reg(d),
-            MI::Smem(n, d, _) => {
+            MI::Smem(n, d, _) | MI::Sload(n, d, ..) => {
                 let w = if n.ends_with("x2") { 2 } else { 1 };
                 (0..w).map(|i| self.assign[d.0 as usize] + i).collect()
             }
@@ -1354,6 +1576,13 @@ fn emit(mi: &[MI], assign: &[u32], vrs: &[(Cls, u8)], labels: u32) -> R<Vec<u32>
             MI::Sop2(n, d, x, y) => a.sop2(n, p.op(d), p.op(x), p.op(y)),
             MI::Sop1(n, d, x) => a.sop1(n, p.op(d), p.op(x)),
             MI::Smem(n, d, off) => a.smem(n, assign[d.0 as usize], 0, *off),
+            MI::Sload(n, d, b, o, off) => a.smem_soff(
+                n,
+                assign[d.0 as usize],
+                assign[b.0 as usize],
+                o.map(|r| assign[r.0 as usize]).unwrap_or(125),
+                *off,
+            ),
             MI::Vop1(n, d, x) => a.vop1(n, p.op(d), p.op(x)),
             MI::Vop2(n, d, x, y) => a.vop2(n, p.op(d), p.op(x), p.op(y)),
             MI::Vop3(n, d, s, neg) => {

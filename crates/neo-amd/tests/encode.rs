@@ -120,6 +120,14 @@ fn memory() {
     );
     check(|a| a.ds("ds_read_b32", 5, 3, 0, 0), &["ds_read_b32 v5, v3"]);
     check(
+        |a| a.smem_soff("s_load_dword", 5, 2, 7, 0),
+        &["s_load_dword s5, s[2:3], s7"],
+    );
+    check(
+        |a| a.vop1("v_readfirstlane_b32", S(9), V(4)),
+        &["v_readfirstlane_b32 s9, v4"],
+    );
+    check(
         |a| a.ds("ds_min_rtn_i32", 5, 3, 4, 8),
         &["ds_min_rtn_i32 v5, v3, v4 offset:8"],
     );

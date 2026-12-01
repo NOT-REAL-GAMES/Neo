@@ -106,6 +106,21 @@ pub fn run_buffers(
     groups: [u32; 3],
     block: [u32; 3],
 ) -> Result<Vec<Vec<u32>>, String> {
+    run_buffers_timed(k, raw, bufs, scalars, groups, block, 1).map(|r| r.0)
+}
+
+/// `run_buffers` launching `reps` times (the buffers are not reset in between, so the kernel
+/// must not read what it writes); also returns the fastest launch (submit to fence).
+#[allow(clippy::too_many_arguments)]
+pub fn run_buffers_timed(
+    k: &Kernel,
+    raw: Option<(u32, u32, u32)>,
+    bufs: &[Vec<u32>],
+    scalars: &[u32],
+    groups: [u32; 3],
+    block: [u32; 3],
+    reps: u32,
+) -> Result<(Vec<Vec<u32>>, Duration), String> {
     let gpu = Gpu::open_igpu()?;
     let mut gbufs = Vec::new();
     for b in bufs {
@@ -132,13 +147,18 @@ pub fn run_buffers(
         params[p.offset as usize..p.offset as usize + bytes.len()].copy_from_slice(&bytes);
     }
     let refs: Vec<&crate::hw::amdgpu::Buffer> = gbufs.iter().collect();
-    match raw {
-        None => gpu.launch(k, &params, groups, block, &refs)?,
-        Some((r1, r2, pre)) => gpu.launch_raw(k, &params, groups, block, r1, r2, pre, &refs)?,
-    };
-    Ok(gbufs
+    let mut best = Duration::MAX;
+    for _ in 0..reps.max(1) {
+        let t = match raw {
+            None => gpu.launch(k, &params, groups, block, &refs)?,
+            Some((r1, r2, pre)) => gpu.launch_raw(k, &params, groups, block, r1, r2, pre, &refs)?,
+        };
+        best = best.min(t);
+    }
+    let out = gbufs
         .iter_mut()
         .zip(bufs)
         .map(|(g, b)| g.dwords()[..b.len()].to_vec())
-        .collect())
+        .collect();
+    Ok((out, best))
 }

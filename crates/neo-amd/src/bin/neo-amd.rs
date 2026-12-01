@@ -130,14 +130,13 @@ fn real_main() -> Result<(), String> {
             println!("{} instances packed in {:?}", g.x * g.y * g.z, t0.elapsed());
             let scalars = [w, h, time.to_bits(), 0];
             let groups = [w.div_ceil(16), h.div_ceil(16), 1];
-            let t0 = std::time::Instant::now();
-            let a = neo_amd::image_run::run_buffers(&k, None, &bufs, &scalars, groups, [16, 16, 1])?.swap_remove(0);
-            let ta = t0.elapsed();
-            let t0 = std::time::Instant::now();
-            let b = neo_amd::image_run::run_buffers(&lk.kernel, Some((lk.rsrc1, lk.rsrc2, lk.user_prefix)), &bufs, &scalars, groups, [16, 16, 1])?.swap_remove(0);
-            let tb = t0.elapsed();
+            let reps = std::env::var("NEO_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+            let (mut a, ta) = neo_amd::image_run::run_buffers_timed(&k, None, &bufs, &scalars, groups, [16, 16, 1], reps)?;
+            let a = a.swap_remove(0);
+            let (mut b, tb) = neo_amd::image_run::run_buffers_timed(&lk.kernel, Some((lk.rsrc1, lk.rsrc2, lk.user_prefix)), &bufs, &scalars, groups, [16, 16, 1], reps)?;
+            let b = b.swap_remove(0);
             let differ = a.iter().zip(&b).filter(|(x, y)| x != y).count();
-            println!("neo-amd: {} dwords, {ta:?}; LLVM 21: {} dwords, {tb:?} (incl. upload)", k.code.len(), lk.kernel.code.len());
+            println!("neo-amd: {} dwords, {ta:?}; LLVM 21: {} dwords, {tb:?} (best of {reps} launches)", k.code.len(), lk.kernel.code.len());
             println!("{} of {} pixels identical, {differ} differ", w * h - differ as u32, w * h);
             let rgba = |px: &[u32]| px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect::<Vec<u8>>();
             if let Some(out) = args.get(10) {
