@@ -73,6 +73,44 @@ fn real_main() -> Result<(), String> {
             }
             if differ == 0 { Ok(()) } else { Err("outputs differ".into()) }
         }
+        Some("gfx12") => {
+            // Every kernel in the given .neo files, built for RDNA 4: neo-amd's GFX10 code through
+            // amd-direct's rdna4 lowering, decoded by LLVM 21 as gfx1201, next to LLVM's own build.
+            let mut bad = 0;
+            println!("{:<52} {:>7} {:>7} {:>7}  check", "kernel", "gfx10", "gfx12", "LLVM");
+            for path in &args[2..] {
+                let src = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+                let prog = neo_lang::parse(&src).map_err(|e| format!("{path}: {e}"))?;
+                for kd in &prog.kernels {
+                    let label = format!("{}:{}", std::path::Path::new(path).file_name().unwrap().to_string_lossy(), kd.name);
+                    let res = (|| -> Result<(usize, usize, usize, String), String> {
+                        let f = neo_lang::ir::lower_kernel(&src, kd).map_err(|e| e.to_string())?;
+                        let k10 = neo_amd::isel::compile(&f)?;
+                        let k12 = neo_amd::isel::compile_for(&f, neo_amd::isel::Target::Rdna4)?;
+                        let lines = neo_amd::llvm::disassemble(&k12.code, "gfx1201")?;
+                        if let Some(l) = lines.iter().find(|l| l.contains("<unknown>") || l.contains("invalid")) {
+                            return Err(format!("LLVM cannot decode: {l}"));
+                        }
+                        if !lines.last().is_some_and(|l| l.starts_with("s_endpgm")) {
+                            return Err("decoded code does not end in s_endpgm".into());
+                        }
+                        let lk = neo_amd::oracle::compile(&f, "gfx1201", std::path::Path::new("target/oracle12"))?;
+                        Ok((k10.code.len(), k12.code.len(), lk.kernel.code.len(), format!("ok, {} instructions decode", lines.len())))
+                    })();
+                    match res {
+                        Ok((a, b, c, msg)) => println!("{label:<52} {a:>7} {b:>7} {c:>7}  {msg}"),
+                        Err(e) => {
+                            let first = e.lines().next().unwrap_or("").chars().take(90).collect::<String>();
+                            if !first.contains("not supported") && !first.contains("is not") {
+                                bad += 1;
+                            }
+                            println!("{label:<52} {:>7} {:>7} {:>7}  skip: {first}", "-", "-", "-");
+                        }
+                    }
+                }
+            }
+            if bad == 0 { Ok(()) } else { Err(format!("{bad} kernel(s) failed")) }
+        }
         Some("stress") => {
             // A stress-quads kernel over live-window's instance grid, neo-amd vs LLVM 21.
             let path = args.get(2).ok_or("missing file")?;

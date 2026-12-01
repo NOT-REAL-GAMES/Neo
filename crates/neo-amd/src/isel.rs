@@ -138,7 +138,21 @@ struct Sel<'f> {
 
 type R<T> = Result<T, String>;
 
+/// The GPU generation code is built for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// RDNA 2 (the Ryzen iGPU, gfx1036): the code generator's native GFX10 form.
+    Rdna2,
+    /// RDNA 4 (RX 9070 = gfx1201, RX 9060 XT = gfx1200): GFX10 form re-encoded by amd-direct's
+    /// `rdna4::lower`, with the thread ids unpacked from v0 first.
+    Rdna4,
+}
+
 pub fn compile(f: &Func) -> R<Kernel> {
+    compile_for(f, Target::Rdna2)
+}
+
+pub fn compile_for(f: &Func, target: Target) -> R<Kernel> {
     let mut s = Sel {
         f,
         mi: vec![],
@@ -153,6 +167,13 @@ pub fn compile(f: &Func) -> R<Kernel> {
         next_label: 0,
     };
     count_uses(&f.body, &mut s.uses);
+    if target == Target::Rdna4 {
+        // GFX11+ pass the thread ids packed in v0 (10 bits each); GFX10 passes v0, v1, v2.
+        let v = |n| MO::P(V(n));
+        s.mi.push(MI::Vop3("v_bfe_u32", v(2), vec![v(0), MO::P(I(20)), MO::P(I(10))], 0));
+        s.mi.push(MI::Vop3("v_bfe_u32", v(1), vec![v(0), MO::P(I(10)), MO::P(I(10))], 0));
+        s.mi.push(MI::Vop2("v_and_b32", v(0), MO::P(I(0x3FF)), v(0)));
+    }
     if has_return(&f.body) {
         let r = s.sreg();
         s.mi.push(MI::Sop1("s_mov_b32", MO::R(r), MO::P(I(0))));
@@ -165,7 +186,13 @@ pub fn compile(f: &Func) -> R<Kernel> {
     s.mi.push(MI::End);
     let mi = insert_waits(s.mi);
     let (assign, vgprs, sgprs) = allocate(&mi, &s.vrs)?;
-    let code = emit(&mi, &assign, &s.vrs, s.next_label)?;
+    let mut code = emit(&mi, &assign, &s.vrs, s.next_label)?;
+    let mut vgprs = vgprs;
+    if target == Target::Rdna4 {
+        let l = crate::hw::isa::rdna4::lower(&code).map_err(|e| format!("RDNA 4 lowering: {e}"))?;
+        code = l.code[..l.code_dwords].to_vec();
+        vgprs = vgprs.max(l.vgprs);
+    }
     Ok(Kernel {
         name: f.name.clone(),
         code,
@@ -877,7 +904,8 @@ impl Sel<'_> {
         }
         let sfx = match t {
             Ty::F32 => "f32",
-            Ty::I32 => "i32",
+            // Equality is sign-blind; the u32 forms are the ones every target encodes.
+            Ty::I32 if !matches!(k, Cmp::Eq | Cmp::Ne) => "i32",
             _ => "u32",
         };
         let name: &'static str = match (k, sfx) {
