@@ -9,6 +9,10 @@ license.workspace = true
 anyhow.workspace = true
 neo-live-window = { workspace = true, default-features = false }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+anyhow.workspace = true
+neo-amd-window = { path = "../../crates/neo-amd-window" }
+
 [features]
 default = ["cuda-13000"]
 cuda-12060 = ["neo-live-window/cuda-12060"]

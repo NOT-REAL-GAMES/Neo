@@ -1,0 +1,14 @@
+[package]
+name = "neo-amd-window"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Runs neo demo kernels on the AMD iGPU through neo-amd and shows them in a window (Linux, no CUDA or D3D12 interop)"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+anyhow.workspace = true
+image.workspace = true
+neo-amd = { path = "../neo-amd" }
+neo-lang.workspace = true
+softbuffer = "0.4.8"
+winit.workspace = true

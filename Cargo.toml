@@ -3,6 +3,7 @@ members = [
     "crates/neo-app",
     "crates/neo-cli",
     "crates/neo-amd",
+    "crates/neo-amd-window",
     "crates/neo-lang",
     "crates/neo-runtime",
     "examples/friendly-demo",
