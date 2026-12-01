@@ -221,3 +221,31 @@ pub fn stress_instances_clustered(g: &Grid) -> (Vec<u8>, Vec<u8>) {
     }
     (out, spheres)
 }
+
+/// neo-runtime's packed macrocell visibility grid (visibility_packing.rs) over the instance
+/// lattice: header (magic, size, dims, count, occupancy and relevance offsets), one record of
+/// cell bounds per macrocell, then the occupancy and relevance bitsets, all bits set.
+pub fn visibility_grid(g: &Grid, size: u32) -> Vec<u8> {
+    let dims = [g.x.div_ceil(size), g.y.div_ceil(size), g.z.div_ceil(size)];
+    let count = dims[0] * dims[1] * dims[2];
+    let words = count.div_ceil(32);
+    let occ = 8 + count * 6;
+    let rel = occ + words;
+    let mut v = vec![0u32; (rel + words) as usize];
+    v[..8].copy_from_slice(&[0x4e45_4f4d, size, dims[0], dims[1], dims[2], count, occ, rel]);
+    let mut at = 8usize;
+    for z in 0..dims[2] {
+        for y in 0..dims[1] {
+            for x in 0..dims[0] {
+                let (a, b, c) = (x * size, y * size, z * size);
+                v[at..at + 6].copy_from_slice(&[a, (a + size - 1).min(g.x - 1), b, (b + size - 1).min(g.y - 1), c, (c + size - 1).min(g.z - 1)]);
+                at += 6;
+            }
+        }
+    }
+    for id in 0..count {
+        v[(occ + id / 32) as usize] |= 1 << (id % 32);
+        v[(rel + id / 32) as usize] |= 1 << (id % 32);
+    }
+    v.iter().flat_map(|w| w.to_le_bytes()).collect()
+}

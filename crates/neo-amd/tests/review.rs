@@ -150,3 +150,25 @@ fn u64_pack_shift_and_atomic_min() {
         assert_eq!(r[1], expect_out, "{name} out");
     }
 }
+
+#[test]
+fn sqrt_is_correctly_rounded() {
+    // sqrtf must match the CPU's correctly rounded result bit for bit, tiny inputs, zeros and
+    // infinity included.
+    let src = "kernel fn k(global u8* v) {
+        let i: u32 = block_id().x * 32u + thread_id().x;
+        ((float*)v)[i] = sqrtf(((float*)v)[i]);
+    }";
+    let mut xs: Vec<f32> = vec![0.0, -0.0, f32::INFINITY, 1e-45, 1e-38, 2.5e-30, 1.0, 2.0, 3.0, 0.1, 1e30, f32::MAX, f32::MIN_POSITIVE];
+    let mut seed = 12345u32;
+    while xs.len() < 256 {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        xs.push(f32::from_bits(seed & 0x7FFF_FFFF).min(f32::MAX));
+    }
+    let expect: Vec<u32> = xs.iter().map(|x| x.sqrt().to_bits()).collect();
+    let bufs = vec![xs.iter().map(|x| x.to_bits()).collect::<Vec<u32>>()];
+    let (a, b) = both("sqrt", src, &bufs, &[0], &[], [8, 1, 1], [32, 1, 1]);
+    let nan = |v: &Vec<u32>| v.iter().map(|b| if f32::from_bits(*b).is_nan() { 0x7FC0_0000 } else { *b }).collect::<Vec<u32>>();
+    assert_eq!(nan(&b), nan(&expect), "LLVM");
+    assert_eq!(nan(&a), nan(&expect), "neo-amd");
+}

@@ -141,6 +141,7 @@ pub static VOPC: &[(&str, u32)] = &[
     ("v_cmp_gt_f32", 0x4),
     ("v_cmp_lg_f32", 0x5),
     ("v_cmp_ge_f32", 0x6),
+    ("v_cmp_class_f32", 0x88),
     ("v_cmp_lt_i32", 0x81),
     ("v_cmp_eq_i32", 0x82),
     ("v_cmp_le_i32", 0x83),

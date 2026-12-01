@@ -748,6 +748,7 @@ impl Sel<'_> {
                         self.mi.push(MI::Vop1(name, MO::R(d), s));
                         Loc::V(d)
                     }
+                    Math::Sqrt => self.fsqrt(&la)?,
                     // Hardware sine/cosine take turns, not radians (what LLVM emits for llvm.sin).
                     Math::Sin | Math::Cos => {
                         let t = self.valu2("v_mul_f32", &Loc::Imm(0x3E22_F983, true), &la, true)?;
@@ -1235,6 +1236,34 @@ impl Sel<'_> {
         let d = self.vreg();
         self.mi.push(MI::Vop3("v_div_fixup_f32", MO::R(d), s, 0));
         Ok(Loc::V(d))
+    }
+
+    /// Correctly rounded f32 square root, the sequence LLVM emits: scale tiny inputs up by
+    /// 2^32, take v_sqrt_f32, nudge the result one ulp down or up by the sign of the
+    /// residual, scale back by 2^-16, and pass +-0 and +inf through.
+    fn fsqrt(&mut self, x: &Loc) -> R<Loc> {
+        let f = |bits: u32| Loc::Imm(bits, true);
+        let scaled = self.valu2("v_mul_f32", &f(0x4F80_0000), x, true)?;
+        let need = self.cmp(Cmp::Gt, &Ty::F32, &f(0x0F80_0000), x)?;
+        let sx = self.select(&Ty::F32, &need, &scaled, x)?;
+        let sxo = self.in_vgpr(&sx)?;
+        let s = self.vreg();
+        self.mi.push(MI::Vop1("v_sqrt_f32", MO::R(s), sxo));
+        let down = self.valu2("v_add_nc_u32", &Loc::Imm(u32::MAX, false), &Loc::V(s), true)?;
+        let up = self.valu2("v_add_nc_u32", &Loc::Imm(1, false), &Loc::V(s), true)?;
+        let (dm, um) = (self.mo(&down)?, self.mo(&up)?);
+        let nd = self.vop3("v_fma_f32", vec![dm, MO::R(s), sxo], 0b001);
+        let nu = self.vop3("v_fma_f32", vec![um, MO::R(s), sxo], 0b001);
+        let c1 = self.cmp(Cmp::Ge, &Ty::F32, &f(0), &Loc::V(nd))?;
+        let s1 = self.select(&Ty::F32, &c1, &down, &Loc::V(s))?;
+        let c2 = self.cmp(Cmp::Lt, &Ty::F32, &f(0), &Loc::V(nu))?;
+        let s2 = self.select(&Ty::F32, &c2, &up, &s1)?;
+        let back = self.valu2("v_mul_f32", &f(0x3780_0000), &s2, true)?;
+        let s3 = self.select(&Ty::F32, &need, &back, &s2)?;
+        let src = self.legal3(vec![sxo, MO::P(I(0x260))], None);
+        let cls = self.sreg();
+        self.mi.push(MI::Vop3("v_cmp_class_f32", MO::R(cls), src, 0));
+        self.select(&Ty::F32, &Loc::Mask(cls), &sx, &s3)
     }
 
     fn cmp(&mut self, k: Cmp, t: &Ty, a: &Loc, b: &Loc) -> R<Loc> {

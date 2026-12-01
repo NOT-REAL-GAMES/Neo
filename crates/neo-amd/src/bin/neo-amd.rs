@@ -111,6 +111,61 @@ fn real_main() -> Result<(), String> {
             }
             if bad == 0 { Ok(()) } else { Err(format!("{bad} kernel(s) failed")) }
         }
+        Some("macrocell") => {
+            // The macrocell ray marcher: a prepare pass marks the 8x8x8-cell macrocells the
+            // camera can see, then the marcher skips empty and irrelevant macrocells.
+            let path = args.get(2).ok_or("missing file")?;
+            let num = |i: usize, d: f32| args.get(i).map(|s| s.parse::<f32>().unwrap()).unwrap_or(d);
+            let (w, h, time) = (num(3, 1280.0) as u32, num(4, 720.0) as u32, num(5, 9.0));
+            let g = neo_amd::stress::Grid { x: num(6, 256.0) as u32, y: num(7, 256.0) as u32, z: num(8, 128.0) as u32 };
+            use neo_amd::stress::*;
+            let gpu = neo_amd::kernel::Gpu::open_igpu()?;
+            let up = |b: &[u8]| -> Result<_, String> {
+                let mut x = gpu.alloc(b.len() as u64)?;
+                x.bytes()[..b.len()].copy_from_slice(b);
+                Ok(x)
+            };
+            let visb = visibility_grid(&g, 8);
+            let words = (u32::from_le_bytes(visb[20..24].try_into().unwrap())).div_ceil(32);
+            let mesh = up(&demo_mesh())?;
+            let inst = up(&stress_instances_aosoa(&g, 32))?;
+            let cam = up(&camera(w, h, time, &g))?;
+            let vis = up(&visb)?;
+            let mut pixels = gpu.alloc(w as u64 * h as u64 * 4)?;
+            let mut frames = vec![];
+            for llvm in [false, true] {
+                let mut times = vec![];
+                for (name, groups, block) in [("instance_visibility_prepare", [words.div_ceil(128), 1, 1], [128, 1, 1]), ("instance_raster", [w.div_ceil(16), h.div_ceil(16), 1], [16, 16, 1])] {
+                    let f = neo_amd::image_run::lower_file(path, name)?;
+                    let ptrs = [("pixels", pixels.va), ("mesh", mesh.va), ("instances", inst.va), ("camera", cam.va), ("visibility", vis.va)];
+                    let sc = [("width", w), ("height", h), ("time", time.to_bits()), ("frame", 0u32)];
+                    let bos = [&pixels, &mesh, &inst, &cam, &vis];
+                    let mut best = std::time::Duration::MAX;
+                    for _ in 0..3 {
+                        let t = if llvm {
+                            let lk = neo_amd::oracle::compile(&f, "gfx1036", std::path::Path::new("target/oracle"))?;
+                            let params = neo_amd::image_run::pack_named(&lk.kernel, &ptrs, &sc)?;
+                            gpu.launch_raw(&lk.kernel, &params, groups, block, lk.rsrc1, lk.rsrc2, lk.user_prefix, &bos)?
+                        } else {
+                            let k = neo_amd::isel::compile(&f)?;
+                            let params = neo_amd::image_run::pack_named(&k, &ptrs, &sc)?;
+                            gpu.launch(&k, &params, groups, block, &bos)?
+                        };
+                        best = best.min(t);
+                    }
+                    times.push(best);
+                }
+                println!("{}: prepare {:.2} ms, march {:.2} ms", if llvm { "LLVM 21" } else { "neo-amd" }, times[0].as_secs_f64() * 1e3, times[1].as_secs_f64() * 1e3);
+                frames.push(pixels.dwords()[..(w * h) as usize].to_vec());
+            }
+            let differ = frames[0].iter().zip(&frames[1]).filter(|(a, b)| a != b).count();
+            println!("{} of {} pixels identical, {differ} differ", w * h - differ as u32, w * h);
+            if let Some(o) = args.get(9) {
+                let rgba: Vec<u8> = frames[0].iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+                image::save_buffer(o, &rgba, w, h, image::ColorType::Rgba8).map_err(|e| e.to_string())?;
+            }
+            if differ != 0 { Err("outputs differ".into()) } else { Ok(()) }
+        }
         Some("occlusion") => {
             // Two-phase occlusion culling for the compute rasterizer: render the clusters seen
             // last frame, build a depth-tile pyramid, render only the other clusters it does not
