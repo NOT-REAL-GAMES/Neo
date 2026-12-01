@@ -120,9 +120,11 @@ struct Region {
     exit: Label,
 }
 
-struct LoopCx {
-    brk: VR,
-    cont: VR,
+/// A loop being emitted. Lanes leave a divergent loop through the `brk`/`cont` masks; a uniform
+/// loop (every lane runs the same iterations, no `return` inside) jumps instead.
+enum LoopCx {
+    Masks { brk: VR, cont: VR },
+    Jumps { latch: Label, exit: Label },
 }
 
 struct Sel<'f> {
@@ -1184,13 +1186,31 @@ impl Sel<'_> {
             Some(r) => self.mi.push(MI::Sop2("s_andn2_b32", EXEC, saved, MO::R(r))),
             None => self.mi.push(MI::Sop1("s_mov_b32", EXEC, saved)),
         }
-        if let Some(l) = self.loops.last() {
-            let (b, c) = (l.brk, l.cont);
+        if let Some(LoopCx::Masks { brk: b, cont: c }) = self.loops.last() {
+            let (b, c) = (*b, *c);
             self.mi.push(MI::Sop2("s_andn2_b32", EXEC, EXEC, MO::R(b)));
             self.mi.push(MI::Sop2("s_andn2_b32", EXEC, EXEC, MO::R(c)));
         }
         let exit = self.regions.last().unwrap().exit;
         self.mi.push(MI::Branch("s_cbranch_execz", exit));
+    }
+
+    /// Whether `nodes` take lanes out of EXEC (a `return`, or a `break`/`continue` of a loop
+    /// that uses masks); such code needs a region whose exit restores EXEC.
+    fn masks_leave(&self, nodes: &[Node]) -> bool {
+        fn walk(ns: &[Node], inner_loop: bool, outer_masks: bool) -> bool {
+            ns.iter().any(|n| match n {
+                Node::Return => true,
+                Node::Break | Node::Continue => !inner_loop && outer_masks,
+                Node::If { then, els, .. } => {
+                    walk(then, inner_loop, outer_masks) || walk(els, inner_loop, outer_masks)
+                }
+                Node::Loop { body, latch } => walk(body, true, outer_masks) || walk(latch, true, outer_masks),
+                _ => false,
+            })
+        }
+        let masks = matches!(self.loops.last(), Some(LoopCx::Masks { .. }));
+        walk(nodes, false, masks)
     }
 
     /// Takes the active lanes out of EXEC into `mask` and jumps to the region's exit.
@@ -1263,6 +1283,21 @@ impl Sel<'_> {
                     return self.nodes(if b != 0 { then } else { els });
                 }
                 let m = self.mask(&c)?;
+                if self.uni.val(*cond) && !self.masks_leave(then) && !self.masks_leave(els) {
+                    // Every active lane agrees: branch on SCC and leave EXEC alone.
+                    let (l_else, l_end) = (self.label(), self.label());
+                    let t = self.sreg();
+                    self.mi.push(MI::Sop2("s_and_b32", MO::R(t), m, EXEC));
+                    self.mi.push(MI::Branch("s_cbranch_scc0", l_else));
+                    self.nodes(then)?;
+                    if !els.is_empty() {
+                        self.mi.push(MI::Branch("s_branch", l_end));
+                    }
+                    self.mi.push(MI::Bind(l_else));
+                    self.nodes(els)?;
+                    self.mi.push(MI::Bind(l_end));
+                    return Ok(());
+                }
                 let saved = self.sreg();
                 let (l_else, l_end) = (self.label(), self.label());
                 self.mi
@@ -1282,6 +1317,26 @@ impl Sel<'_> {
                 self.mi.push(MI::Bind(l_end));
                 self.restore_exec(MO::R(saved));
             }
+            Node::Loop { body, latch }
+                if self.uni.loop_uniform(body) && !has_return(body) && !has_return(latch) =>
+            {
+                let (head, l_latch, exit) = (self.label(), self.label(), self.label());
+                self.mi.push(MI::LoopBegin);
+                self.mi.push(MI::Bind(head));
+                self.loops.push(LoopCx::Jumps { latch: l_latch, exit });
+                // No lane leaves on its own, so EXEC is the same on every path through here.
+                self.regions.push(Region { exit: l_latch });
+                self.nodes(body)?;
+                self.regions.pop();
+                self.mi.push(MI::Bind(l_latch));
+                self.loops.pop();
+                self.regions.push(Region { exit });
+                self.nodes(latch)?;
+                self.regions.pop();
+                self.mi.push(MI::Branch("s_branch", head));
+                self.mi.push(MI::Bind(exit));
+                self.mi.push(MI::LoopEnd);
+            }
             Node::Loop { body, latch } => {
                 let saved = self.sreg();
                 let brk = self.sreg();
@@ -1293,7 +1348,7 @@ impl Sel<'_> {
                 self.mi.push(MI::Bind(head));
                 self.mi
                     .push(MI::Sop1("s_mov_b32", MO::R(cont), MO::P(I(0))));
-                self.loops.push(LoopCx { brk, cont });
+                self.loops.push(LoopCx::Masks { brk, cont });
                 self.regions.push(Region { exit: l_latch });
                 self.nodes(body)?;
                 self.regions.pop();
@@ -1314,14 +1369,26 @@ impl Sel<'_> {
                 self.mi.push(MI::LoopEnd);
                 self.restore_exec(MO::R(saved));
             }
-            Node::Break => {
-                let b = self.loops.last().ok_or("`break` outside a loop")?.brk;
-                self.leave(b);
-            }
-            Node::Continue => {
-                let c = self.loops.last().ok_or("`continue` outside a loop")?.cont;
-                self.leave(c);
-            }
+            Node::Break => match self.loops.last().ok_or("`break` outside a loop")? {
+                LoopCx::Masks { brk, .. } => {
+                    let b = *brk;
+                    self.leave(b)
+                }
+                LoopCx::Jumps { exit, .. } => {
+                    let e = *exit;
+                    self.mi.push(MI::Branch("s_branch", e))
+                }
+            },
+            Node::Continue => match self.loops.last().ok_or("`continue` outside a loop")? {
+                LoopCx::Masks { cont, .. } => {
+                    let c = *cont;
+                    self.leave(c)
+                }
+                LoopCx::Jumps { latch, .. } => {
+                    let l = *latch;
+                    self.mi.push(MI::Branch("s_branch", l))
+                }
+            },
             Node::Return => {
                 let r = self.ret.unwrap();
                 self.leave(r);

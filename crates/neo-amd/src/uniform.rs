@@ -109,6 +109,11 @@ impl Uniformity {
         }
     }
 
+    /// Whether every lane that enters a loop with this body runs the same iterations.
+    pub fn loop_uniform(&self, body: &[Node]) -> bool {
+        !self.divergent_exit(body, false, true)
+    }
+
     /// Whether `nodes` (a loop body at `top`) hold an exit of that loop, or a `return`, under
     /// divergent control.
     fn divergent_exit(&self, nodes: &[Node], div: bool, top: bool) -> bool {
