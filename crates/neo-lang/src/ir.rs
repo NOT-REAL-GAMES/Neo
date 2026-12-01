@@ -129,6 +129,20 @@ pub enum Math {
     Cos,
 }
 
+/// Read-modify-write on memory; the result is the old value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Atomic {
+    Add,
+    Sub,
+    /// Signed or unsigned by the element type.
+    Min,
+    Max,
+    And,
+    Or,
+    Xor,
+    Exch,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
     /// A constant of the value's type, as its 32-bit pattern.
@@ -147,6 +161,9 @@ pub enum Op {
     Load(Val),
     ReadVar(Var),
     Math(Math, Val),
+    /// The address of a `shared` array: byte offset in the workgroup's LDS.
+    Shared(u32),
+    Atomic(Atomic, Val, Val),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -186,6 +203,8 @@ pub struct Func {
     pub name: String,
     pub params: Vec<Param>,
     pub params_bytes: u32,
+    /// Bytes of workgroup-shared memory the `shared` arrays use.
+    pub shared_bytes: u32,
     pub vals: Vec<Ty>,
     pub vars: Vec<(String, Ty)>,
     pub body: Vec<Node>,
@@ -230,6 +249,7 @@ pub fn lower_kernel(source: &str, kernel: &Kernel) -> Result<Func, ParseError> {
             name: kernel.name.clone(),
             params,
             params_bytes: off,
+            shared_bytes: 0,
             vals: vec![],
             vars: vec![],
             body: vec![],
@@ -240,6 +260,7 @@ pub fn lower_kernel(source: &str, kernel: &Kernel) -> Result<Func, ParseError> {
         struct_ids: HashMap::new(),
         helpers: HashMap::new(),
         inline_depth: 0,
+        consts: HashMap::new(),
     };
     for (name, fields) in &prelude.structs {
         cx.register_struct(name, fields, kernel.span)?;
@@ -350,6 +371,9 @@ enum Binding {
     Var(Var),
     /// A vector variable, one IR variable per component.
     Vector(Vec<Var>),
+    /// A per-thread array, one IR variable per element; a non-constant index reads through a
+    /// chain of selects and writes every element conditionally (so no scratch memory).
+    Array(Vec<Var>),
 }
 
 /// A prelude helper, inlined at each call.
@@ -468,6 +492,7 @@ struct Cx {
     struct_ids: HashMap<String, u32>,
     helpers: HashMap<String, Helper>,
     inline_depth: u32,
+    consts: HashMap<Val, u32>,
 }
 
 type R<T> = Result<T, ParseError>;
@@ -498,7 +523,9 @@ impl Cx {
     }
 
     fn konst(&mut self, ty: Ty, bits: u32) -> Val {
-        self.def(ty, Op::Const(bits))
+        let v = self.def(ty, Op::Const(bits));
+        self.consts.insert(v, bits);
+        v
     }
 
     /// Converts `v` to `to` (no-op when equal).
@@ -757,11 +784,33 @@ impl Cx {
                 let nodes = self.region(|cx| cx.stmts(b))?;
                 self.out.last_mut().unwrap().extend(nodes);
             }
-            StmtKind::Shared { .. } => {
-                return Err(err("shared arrays are not supported by the IR yet", s.span));
+            StmtKind::Shared { name, ty, len } => {
+                let elem = match self.ctype(ty) {
+                    Some(CTy::S(t)) if !matches!(t, Ty::Ptr(..) | Ty::Bool) => t,
+                    _ => return Err(err(format!("shared arrays of `{}` are not supported yet", ty.base), s.span)),
+                };
+                let off = self.f.shared_bytes.next_multiple_of(elem.size().max(4));
+                self.f.shared_bytes = off + elem.size() * len;
+                let p = self.def(Ty::Ptr(Space::Shared, Box::new(elem)), Op::Shared(off));
+                self.bind(name, Binding::Value(p));
             }
-            StmtKind::LocalArray { .. } => {
-                return Err(err("local arrays are not supported by the IR yet", s.span));
+            StmtKind::LocalArray { name, ty, len } => {
+                let elem = match self.ctype(ty) {
+                    Some(CTy::S(t)) if !matches!(t, Ty::Ptr(..)) => t,
+                    _ => return Err(err(format!("local arrays of `{}` are not supported yet", ty.base), s.span)),
+                };
+                let elem = if elem == Ty::U8 { Ty::U32 } else { elem };
+                if *len > 64 {
+                    return Err(err("local arrays longer than 64 are not supported yet", s.span));
+                }
+                let mut vars = Vec::new();
+                for i in 0..*len {
+                    let var = self.new_var(format!("{name}[{i}]"), elem.clone());
+                    let z = self.zero(&elem);
+                    self.emit(Node::WriteVar(var, z));
+                    vars.push(var);
+                }
+                self.bind(name, Binding::Array(vars));
             }
             StmtKind::Struct { name, fields } => self.register_struct(name, fields, s.span)?,
         }
@@ -848,8 +897,29 @@ impl Cx {
                 Some(Binding::Vector(_)) => {
                     Err(err(format!("`{n}` is a vector; assign a vector"), lhs.span))
                 }
+                Some(Binding::Array(_)) => Err(err(format!("`{n}` is an array"), lhs.span)),
                 None => Err(err(format!("unknown name `{n}`"), lhs.span)),
             },
+            ExprKind::Index(a, i) if self.array(a).is_some() => {
+                let vars = self.array(a).unwrap();
+                let i = self.rvalue(i)?;
+                let i = self.conv(i, &Ty::U32);
+                let t = self.f.vars[vars[0].0 as usize].1.clone();
+                let v = self.assign_conv(value, &t, lhs.span)?;
+                if let Some(k) = self.consts.get(&i).copied() {
+                    let var = *vars.get(k as usize).ok_or_else(|| err("array index out of range", lhs.span))?;
+                    self.emit(Node::WriteVar(var, v));
+                } else {
+                    for (k, var) in vars.iter().enumerate() {
+                        let kk = self.konst(Ty::U32, k as u32);
+                        let hit = self.def(Ty::Bool, Op::Cmp(Cmp::Eq, i, kk));
+                        let cur = self.def(t.clone(), Op::ReadVar(*var));
+                        let nv = self.def(t.clone(), Op::Select(hit, v, cur));
+                        self.emit(Node::WriteVar(*var, nv));
+                    }
+                }
+                Ok(())
+            }
             ExprKind::Field(b, f) if matches!(&b.kind, ExprKind::Ident(n) if matches!(self.lookup(n), Some(Binding::Vector(_)))) =>
             {
                 let ExprKind::Ident(n) = &b.kind else { unreachable!() };
@@ -969,6 +1039,7 @@ impl Cx {
                     CTy::S(_) => Err(err(format!("no field `{f}` on a scalar"), e.span)),
                 }
             }
+            ExprKind::Index(a, _) if self.array(a).is_some() => Ok(None),
             ExprKind::Index(..) | ExprKind::Unary(UnOp::Deref, _) => {
                 let p = self.address(e)?;
                 let t = match self.ty(p).pointee().unwrap() {
@@ -1120,6 +1191,9 @@ impl Cx {
                     let t = self.f.vars[var.0 as usize].1.clone();
                     Ok(RV::S(self.def(t, Op::ReadVar(var))))
                 }
+                Some(Binding::Array(_)) => {
+                    Err(err(format!("array `{n}` used as a value; index it"), e.span))
+                }
                 Some(Binding::Vector(vars)) => {
                     let mut c = Vec::new();
                     for var in vars {
@@ -1242,6 +1316,25 @@ impl Cx {
                 UnOp::AddrOf => Err(err("`&` is only supported as an atomic's argument", e.span)),
                 UnOp::Plus | UnOp::Neg => unreachable!(),
             },
+            ExprKind::Index(a, i) if self.array(a).is_some() => {
+                let vars = self.array(a).unwrap();
+                let i = self.rvalue(i)?;
+                let i = self.conv(i, &Ty::U32);
+                let t = self.f.vars[vars[0].0 as usize].1.clone();
+                if let Some(k) = self.consts.get(&i).copied() {
+                    let var = *vars.get(k as usize).ok_or_else(|| err("array index out of range", e.span))?;
+                    return Ok(self.def(t, Op::ReadVar(var)));
+                }
+                // Out-of-range indices read the last element.
+                let mut r = self.def(t.clone(), Op::ReadVar(*vars.last().unwrap()));
+                for (k, var) in vars.iter().enumerate().rev().skip(1) {
+                    let kk = self.konst(Ty::U32, k as u32);
+                    let hit = self.def(Ty::Bool, Op::Cmp(Cmp::Eq, i, kk));
+                    let cur = self.def(t.clone(), Op::ReadVar(*var));
+                    r = self.def(t.clone(), Op::Select(hit, cur, r));
+                }
+                Ok(r)
+            }
             ExprKind::Index(..) => {
                 let p = self.address(e)?;
                 if let Some(Ty::Struct(_)) = self.ty(p).pointee() {
@@ -1283,6 +1376,17 @@ impl Cx {
                 })
             }
             _ => unreachable!("handled by rv"),
+        }
+    }
+
+    /// The element variables when `e` names a local array.
+    fn array(&self, e: &Expr) -> Option<Vec<Var>> {
+        match &e.kind {
+            ExprKind::Ident(n) => match self.lookup(n) {
+                Some(Binding::Array(v)) => Some(v),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
@@ -1349,6 +1453,35 @@ impl Cx {
     fn call(&mut self, name: &str, args: &[Expr], span: Span) -> R<RV> {
         if self.helpers.contains_key(name) {
             return self.inline(name, args, span);
+        }
+        let atomic = match name {
+            "atomicAdd" => Some(Atomic::Add),
+            "atomicSub" => Some(Atomic::Sub),
+            "atomicMin" => Some(Atomic::Min),
+            "atomicMax" => Some(Atomic::Max),
+            "atomicAnd" => Some(Atomic::And),
+            "atomicOr" => Some(Atomic::Or),
+            "atomicXor" => Some(Atomic::Xor),
+            "atomicExch" => Some(Atomic::Exch),
+            _ => None,
+        };
+        if let Some(k) = atomic {
+            let [target, value] = args else {
+                return Err(err(format!("`{name}` takes 2 arguments"), span));
+            };
+            let ExprKind::Unary(UnOp::AddrOf, lv) = &target.kind else {
+                return Err(err(format!("`{name}`'s first argument must be `&lvalue`"), span));
+            };
+            let (p, t) = self
+                .place(lv)?
+                .ok_or_else(|| err(format!("`{name}` needs memory, not a variable"), span))?;
+            let t = match t {
+                CTy::S(t @ (Ty::I32 | Ty::U32)) => t,
+                _ => return Err(err(format!("`{name}` on this type is not supported yet"), span)),
+            };
+            let v = self.rvalue(value)?;
+            let v = self.conv(v, &t);
+            return Ok(RV::S(self.def(t, Op::Atomic(k, p, v))));
         }
         let ctor = name.strip_prefix("make_").unwrap_or(name);
         if let Some((el, n)) = vector_named(ctor) {

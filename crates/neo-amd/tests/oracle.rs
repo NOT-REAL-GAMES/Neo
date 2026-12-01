@@ -166,3 +166,66 @@ fn integer_division() {
         out[i] = v / (i + 1u) + v % 1000u + (v / 64u) * 3u + (v % 16u) + as_u32(s / d) + as_u32(s % d) * 7u + as_u32(s / -5) + v / e;
     }}"), 1000, &[(-37i32) as u32]);
 }
+
+#[test]
+fn shared_memory_reduction_with_barriers() {
+    check("shared_memory_reduction_with_barriers", &format!("{HEAD}) {{
+        shared u32 sums[64];
+        shared u8 bytes[64];
+        let t: u32 = thread_id().x;
+        let i: u32 = block_id().x * block_dim().x + t;
+        sums[t] = inp[i];
+        bytes[t] = as_u8(inp[i]);
+        block_barrier();
+        for (u32 stride = 32u; stride > 0u; stride = stride >> 1u) {{
+            if (t < stride) {{ sums[t] = sums[t] + sums[t + stride]; }}
+            block_barrier();
+        }}
+        out[i] = sums[0] + bytes[63u - t] * 3u;
+    }}"), 1024, &[]);
+}
+
+#[test]
+fn atomics_global_and_shared() {
+    check("atomics_global_and_shared", &format!("{HEAD}) {{
+        shared u32 count[2];
+        shared i32 lo[1];
+        let t: u32 = thread_id().x;
+        let i: u32 = block_id().x * block_dim().x + t;
+        if (t == 0u) {{ count[0] = 0u; count[1] = 0u; lo[0] = 2147483647; }}
+        block_barrier();
+        let v: u32 = inp[i];
+        atomicAdd(&count[0], v & 7u);
+        atomicXor(&count[1], v);
+        atomicMin(&lo[0], as_i32(v) - 1000000);
+        // The output starts as 0xDEADBEEF everywhere (no grid-wide barrier to zero it first).
+        atomicAdd(&out[v & 15u], 1u);
+        atomicMin(&out[16u + (v & 15u)], v);
+        atomicOr(&out[32u + (v & 7u)], 1u << (v & 31u));
+        block_barrier();
+        let old: u32 = atomicAdd(&count[0], 0u);
+        if (t == 0u) {{
+            out[64u + block_id().x * 3u] = old;
+            out[65u + block_id().x * 3u] = count[1];
+            out[66u + block_id().x * 3u] = as_u32(lo[0]);
+        }}
+    }}"), 1024, &[]);
+}
+
+#[test]
+fn local_arrays() {
+    check("local_arrays", &format!("{HEAD}) {{
+        let i: u32 = block_id().x * block_dim().x + thread_id().x;
+        if (i >= n) {{ return; }}
+        let v: u32 = inp[i];
+        float a[8];
+        u32 b[5];
+        for (u32 k = 0u; k < 8u; k++) {{ a[k] = as_f32(v >> k) * 0.5f; }}
+        b[0] = v; b[4] = v ^ 0xffffu;
+        b[v % 5u] += 7u;
+        a[v & 7u] = -1.0f;
+        let s: f32 = 0.0f;
+        for (u32 k = 0u; k < 8u; k++) {{ s = s + a[k] * as_f32(k + 1u); }}
+        out[i] = as_u32(s) + b[(v >> 3u) % 5u] + b[0] + b[4];
+    }}"), 1000, &[]);
+}

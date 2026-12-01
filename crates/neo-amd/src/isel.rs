@@ -12,7 +12,7 @@
 
 use crate::asm::{Asm, Label, Opnd, Opnd::*};
 use crate::kernel::{FIRST_FREE_SGPR, FIRST_FREE_VGPR, Kernel, SGPR_TGID, VGPR_TID};
-use neo_lang::ir::{Bin, Builtin, Cmp, Func, Math, Node, Op, Ty, Un, Val, Var};
+use neo_lang::ir::{Atomic, Bin, Builtin, Cmp, Func, Math, Node, Op, Ty, Un, Val, Var};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -44,6 +44,12 @@ enum MI {
     Gload(&'static str, MO, MO, VR, i32),
     /// name, vaddr, data, saddr pair, imm offset
     Gstore(&'static str, MO, MO, VR, i32),
+    /// Returning global atomic: name, vdst, vaddr, data, saddr pair, imm offset
+    Gatomic(&'static str, MO, MO, MO, VR, i32),
+    /// LDS: name, vdst (loads and returning atomics), address, data, imm offset
+    Ds(&'static str, Option<MO>, MO, Option<MO>, u16),
+    /// Workgroup barrier (waits for this wave's memory operations first).
+    Barrier,
     Branch(&'static str, Label),
     Bind(Label),
     LoopBegin,
@@ -71,6 +77,11 @@ impl MI {
             MI::Vop3b(_, d, sd, s) => (rs(&[*d, *sd]), rs(s)),
             MI::Gload(_, d, a, s, _) => (rs(&[*d]), [rs(&[*a]), vec![*s]].concat()),
             MI::Gstore(_, a, dat, s, _) => (vec![], [rs(&[*a, *dat]), vec![*s]].concat()),
+            MI::Gatomic(_, d, a, dat, s, _) => (rs(&[*d]), [rs(&[*a, *dat]), vec![*s]].concat()),
+            MI::Ds(_, d, a, dat, _) => (
+                d.iter().filter_map(r).collect(),
+                [Some(*a), *dat].iter().flatten().filter_map(r).collect(),
+            ),
             _ => (vec![], vec![]),
         }
     }
@@ -89,6 +100,8 @@ enum Loc {
     Mask(VR),
     /// A global pointer: SGPR pair base + 32-bit byte offset.
     Ptr(VR, Box<Loc>),
+    /// A workgroup-shared (LDS) pointer: 32-bit byte address.
+    Lds(Box<Loc>),
 }
 
 impl Loc {
@@ -158,7 +171,7 @@ pub fn compile(f: &Func) -> R<Kernel> {
         code,
         vgprs,
         sgprs,
-        lds_bytes: 0,
+        lds_bytes: f.shared_bytes,
         params_bytes: f.params_bytes,
         params: f.params.clone(),
     })
@@ -172,7 +185,7 @@ fn count_uses(nodes: &[Node], u: &mut HashMap<Val, u32>) {
         match n {
             Node::Def(_, op) => match op {
                 Op::Un(_, a) | Op::Conv(a) | Op::Load(a) | Op::Math(_, a) => add(u, a),
-                Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::PtrAdd(a, b) => {
+                Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::PtrAdd(a, b) | Op::Atomic(_, a, b) => {
                     add(u, a);
                     add(u, b);
                 }
@@ -242,7 +255,7 @@ impl Sel<'_> {
             Loc::Imm(b, false) => MO::P(I(*b as i32)),
             Loc::S(r) | Loc::V(r) | Loc::Mask(r) => MO::R(*r),
             Loc::Fixed(o) => MO::P(*o),
-            Loc::Ptr(..) => return Err("a pointer used as a number".into()),
+            Loc::Ptr(..) | Loc::Lds(_) => return Err("a pointer used as a number".into()),
         })
     }
     /// The operand in a VGPR, copying if needed.
@@ -346,7 +359,7 @@ impl Sel<'_> {
     // ---------------------------------------------------------------- values
 
     fn def(&mut self, v: Val, op: &Op) -> R<()> {
-        let pure = !matches!(op, Op::Load(_));
+        let pure = !matches!(op, Op::Load(_) | Op::Atomic(..));
         if self.uses.get(&v).copied().unwrap_or(0) == 0 && pure {
             return Ok(());
         }
@@ -403,11 +416,54 @@ impl Sel<'_> {
                 let from = self.f.ty(*a).clone();
                 self.conv(&from, &ty, &self.get(*a))?
             }
+            Op::Shared(off) => Loc::Lds(Box::new(Loc::Imm(*off, false))),
+            Op::Atomic(k, p, x) => {
+                let signed = ty == Ty::I32;
+                let lx = self.get(*x);
+                let data = self.in_vgpr(&lx)?;
+                let d = self.vreg();
+                if let Loc::Lds(_) = self.get(*p) {
+                    let name = match k {
+                        Atomic::Add => "ds_add_rtn_u32",
+                        Atomic::Sub => "ds_sub_rtn_u32",
+                        Atomic::Min if signed => "ds_min_rtn_i32",
+                        Atomic::Min => "ds_min_rtn_u32",
+                        Atomic::Max if signed => "ds_max_rtn_i32",
+                        Atomic::Max => "ds_max_rtn_u32",
+                        Atomic::And => "ds_and_rtn_b32",
+                        Atomic::Or => "ds_or_rtn_b32",
+                        Atomic::Xor => "ds_xor_rtn_b32",
+                        Atomic::Exch => "ds_wrxchg_rtn_b32",
+                    };
+                    let (addr, imm) = self.lds_address(*p)?;
+                    self.mi.push(MI::Ds(name, Some(MO::R(d)), addr, Some(data), imm));
+                } else {
+                    let name = match k {
+                        Atomic::Add => "global_atomic_add",
+                        Atomic::Sub => "global_atomic_sub",
+                        Atomic::Min if signed => "global_atomic_smin",
+                        Atomic::Min => "global_atomic_umin",
+                        Atomic::Max if signed => "global_atomic_smax",
+                        Atomic::Max => "global_atomic_umax",
+                        Atomic::And => "global_atomic_and",
+                        Atomic::Or => "global_atomic_or",
+                        Atomic::Xor => "global_atomic_xor",
+                        Atomic::Exch => "global_atomic_swap",
+                    };
+                    let (base, vaddr, imm) = self.address(*p)?;
+                    self.mi.push(MI::Gatomic(name, MO::R(d), vaddr, data, base, imm));
+                }
+                Loc::V(d)
+            }
             Op::PtrAdd(p, off) => match self.get(*p) {
                 Loc::Ptr(base, o) => {
                     let off = self.get(*off);
                     let sum = self.bin(Bin::Add, &Ty::U32, &o, &off)?;
                     Loc::Ptr(base, Box::new(sum))
+                }
+                Loc::Lds(o) => {
+                    let off = self.get(*off);
+                    Loc::Lds(Box::new(self.bin(Bin::Add, &Ty::U32, &o, &off)?))
                 }
                 _ => {
                     return Err(
@@ -415,6 +471,18 @@ impl Sel<'_> {
                     );
                 }
             },
+            Op::Load(p) if matches!(self.get(*p), Loc::Lds(_)) => {
+                let elem = self.f.ty(*p).pointee().cloned().unwrap();
+                let name = match elem {
+                    Ty::U8 => "ds_read_u8",
+                    Ty::I32 | Ty::U32 | Ty::F32 => "ds_read_b32",
+                    t => return Err(format!("shared loads of {t} are not supported yet")),
+                };
+                let (addr, imm) = self.lds_address(*p)?;
+                let d = self.vreg();
+                self.mi.push(MI::Ds(name, Some(MO::R(d)), addr, None, imm));
+                Loc::V(d)
+            }
             Op::Load(p) => {
                 let elem = self.f.ty(*p).pointee().cloned().unwrap();
                 let name = match elem {
@@ -494,6 +562,22 @@ impl Sel<'_> {
         };
         self.vars.insert(var, r);
         r
+    }
+
+    /// VGPR address operand and immediate offset for an LDS pointer value.
+    fn lds_address(&mut self, p: Val) -> R<(MO, u16)> {
+        match self.get(p) {
+            Loc::Lds(off) => {
+                if let Loc::Imm(k, _) = *off
+                    && k < 65536
+                {
+                    let z = self.in_vgpr(&Loc::Imm(0, false))?;
+                    return Ok((z, k as u16));
+                }
+                Ok((self.in_vgpr(&off)?, 0))
+            }
+            _ => Err("not a shared-memory pointer".into()),
+        }
     }
 
     /// Base SGPR pair, 32-bit VGPR offset operand and immediate offset for a pointer value.
@@ -905,6 +989,18 @@ impl Sel<'_> {
     fn node(&mut self, n: &Node) -> R<()> {
         match n {
             Node::Def(v, op) => self.def(*v, op)?,
+            Node::Store { ptr, val } if matches!(self.get(*ptr), Loc::Lds(_)) => {
+                let elem = self.f.ty(*ptr).pointee().cloned().unwrap();
+                let name = match elem {
+                    Ty::U8 => "ds_write_b8",
+                    Ty::I32 | Ty::U32 | Ty::F32 => "ds_write_b32",
+                    t => return Err(format!("shared stores of {t} are not supported yet")),
+                };
+                let lv = self.get(*val);
+                let data = self.in_vgpr(&lv)?;
+                let (addr, imm) = self.lds_address(*ptr)?;
+                self.mi.push(MI::Ds(name, None, addr, Some(data), imm));
+            }
             Node::Store { ptr, val } => {
                 let elem = self.f.ty(*ptr).pointee().cloned().unwrap();
                 let name = match elem {
@@ -1003,9 +1099,7 @@ impl Sel<'_> {
                 let r = self.ret.unwrap();
                 self.leave(r);
             }
-            Node::Barrier => {
-                return Err("block_barrier is not supported by the AMD backend yet".into());
-            }
+            Node::Barrier => self.mi.push(MI::Barrier),
         }
         Ok(())
     }
@@ -1052,7 +1146,7 @@ fn insert_waits(mi: Vec<MI>) -> Vec<MI> {
     for m in mi {
         let flush_all = matches!(
             m,
-            MI::Branch(..) | MI::Bind(_) | MI::LoopBegin | MI::LoopEnd
+            MI::Branch(..) | MI::Bind(_) | MI::LoopBegin | MI::LoopEnd | MI::Barrier
         );
         let (defs, uses) = m.regs();
         let touches = |set: &HashSet<VR>| defs.iter().chain(uses.iter()).any(|r| set.contains(r));
@@ -1077,8 +1171,11 @@ fn insert_waits(mi: Vec<MI>) -> Vec<MI> {
             MI::Smem(_, d, _) => {
                 lgkm.insert(*d);
             }
-            MI::Gload(_, MO::R(d), ..) => {
+            MI::Gload(_, MO::R(d), ..) | MI::Gatomic(_, MO::R(d), ..) => {
                 vm.insert(*d);
+            }
+            MI::Ds(_, Some(MO::R(d)), ..) => {
+                lgkm.insert(*d);
             }
             _ => {}
         }
@@ -1248,6 +1345,24 @@ fn emit(mi: &[MI], assign: &[u32], vrs: &[(Cls, u8)], labels: u32) -> R<Vec<u32>
                 let b = assign[base.0 as usize];
                 vmem_sgprs.extend([b, b + 1]);
                 a.global(n, 0, p.vnum(va), p.vnum(dat), Some(b), *off)
+            }
+            MI::Gatomic(n, d, va, dat, base, off) => {
+                let b = assign[base.0 as usize];
+                vmem_sgprs.extend([b, b + 1]);
+                a.global(n, p.vnum(d), p.vnum(va), p.vnum(dat), Some(b), *off)
+            }
+            MI::Ds(n, d, addr, dat, off) => a.ds(
+                n,
+                d.as_ref().map(|d| p.vnum(d)).unwrap_or(0),
+                p.vnum(addr),
+                dat.as_ref().map(|d| p.vnum(d)).unwrap_or(0),
+                *off,
+            ),
+            MI::Barrier => {
+                // LDS writes (lgkm) and global stores (vscnt) must land before other waves read.
+                a.waitcnt(None, Some(0));
+                a.sopk("s_waitcnt_vscnt", Opnd::Null, 0);
+                a.sopp("s_barrier", 0);
             }
             MI::Branch(n, l) => a.branch(n, lab(l)),
             MI::Bind(l) => a.bind(lab(l)),

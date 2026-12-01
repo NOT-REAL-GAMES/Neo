@@ -6,7 +6,7 @@
 //! (RSRC1/RSRC2 and user-SGPR layout) are taken from the object.
 
 use crate::kernel::Kernel;
-use neo_lang::ir::{Bin, Builtin, Cmp, Func, Math, Node, Op, Ty, Un, Val};
+use neo_lang::ir::{Atomic, Bin, Builtin, Cmp, Func, Math, Node, Op, Space, Ty, Un, Val};
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::process::Command;
@@ -17,7 +17,8 @@ fn lty(t: &Ty) -> &'static str {
         Ty::I32 | Ty::U32 => "i32",
         Ty::U8 => "i8",
         Ty::F32 => "float",
-        Ty::Ptr(..) => "ptr addrspace(1)",
+        Ty::Ptr(Space::Global, _) => "ptr addrspace(1)",
+        Ty::Ptr(Space::Shared, _) => "ptr addrspace(3)",
         Ty::Struct(_) => unreachable!("structs are only pointees"),
     }
 }
@@ -74,16 +75,14 @@ impl Gen<'_> {
             Node::Def(v, op) => self.def(*v, op),
             Node::Store { ptr, val } => {
                 let elem = self.f.ty(*ptr).pointee().unwrap().clone();
+                let pt = lty(self.f.ty(*ptr));
                 let (p, x) = (self.n(*ptr), self.n(*val));
                 if elem == Ty::U8 {
                     let t = self.t();
                     self.line(format!("{t} = trunc i32 {x} to i8"));
-                    self.line(format!("store i8 {t}, ptr addrspace(1) {p}, align 1"));
+                    self.line(format!("store i8 {t}, {pt} {p}, align 1"));
                 } else {
-                    self.line(format!(
-                        "store {} {x}, ptr addrspace(1) {p}, align 4",
-                        lty(&elem)
-                    ));
+                    self.line(format!("store {} {x}, {pt} {p}, align 4", lty(&elem)));
                 }
             }
             Node::WriteVar(var, v) => {
@@ -126,8 +125,11 @@ impl Gen<'_> {
             }
             Node::Return => self.terminate("ret void".into()),
             Node::Barrier => {
+                // __syncthreads: workgroup release, barrier, workgroup acquire.
                 self.intrinsic("declare void @llvm.amdgcn.s.barrier()");
+                self.line("fence syncscope(\"workgroup\") release".into());
                 self.line("call void @llvm.amdgcn.s.barrier()".into());
+                self.line("fence syncscope(\"workgroup\") acquire".into());
             }
         }
     }
@@ -270,23 +272,53 @@ impl Gen<'_> {
                 self.line(format!("{name} = {o} {} {x} to {lt}", lty(&from)));
             }
             Op::PtrAdd(p, off) => {
+                let pt = lty(self.f.ty(*p));
                 let (p, o) = (self.n(*p), self.n(*off));
-                let z = self.t();
-                self.line(format!("{z} = zext i32 {o} to i64"));
-                self.line(format!(
-                    "{name} = getelementptr i8, ptr addrspace(1) {p}, i64 {z}"
-                ));
+                if pt.ends_with("(3)") {
+                    self.line(format!("{name} = getelementptr i8, {pt} {p}, i32 {o}"));
+                } else {
+                    let z = self.t();
+                    self.line(format!("{z} = zext i32 {o} to i64"));
+                    self.line(format!("{name} = getelementptr i8, {pt} {p}, i64 {z}"));
+                }
             }
             Op::Load(p) => {
                 let elem = self.f.ty(*p).pointee().unwrap().clone();
+                let pt = lty(self.f.ty(*p));
                 let p = self.n(*p);
                 if elem == Ty::U8 {
                     let t = self.t();
-                    self.line(format!("{t} = load i8, ptr addrspace(1) {p}, align 1"));
+                    self.line(format!("{t} = load i8, {pt} {p}, align 1"));
                     self.line(format!("{name} = zext i8 {t} to i32"));
                 } else {
-                    self.line(format!("{name} = load {lt}, ptr addrspace(1) {p}, align 4"));
+                    self.line(format!("{name} = load {lt}, {pt} {p}, align 4"));
                 }
+            }
+            Op::Shared(off) => {
+                self.line(format!(
+                    "{name} = getelementptr i8, ptr addrspace(3) @neo.lds, i32 {off}"
+                ));
+            }
+            Op::Atomic(k, p, x) => {
+                let pt = lty(self.f.ty(*p));
+                let signed = ty == Ty::I32;
+                let op = match k {
+                    Atomic::Add => "add",
+                    Atomic::Sub => "sub",
+                    Atomic::Min if signed => "min",
+                    Atomic::Min => "umin",
+                    Atomic::Max if signed => "max",
+                    Atomic::Max => "umax",
+                    Atomic::And => "and",
+                    Atomic::Or => "or",
+                    Atomic::Xor => "xor",
+                    Atomic::Exch => "xchg",
+                };
+                let scope = if pt.ends_with("(3)") { "workgroup" } else { "agent" };
+                let (p, x) = (self.n(*p), self.n(*x));
+                self.line(format!(
+                    "{name} = atomicrmw {op} {pt} {p}, i32 {x} syncscope(\"{scope}\") monotonic, align 4"
+                ));
             }
             Op::ReadVar(var) => {
                 self.line(format!(
@@ -369,6 +401,13 @@ pub fn llvm_ir(f: &Func) -> String {
     for d in &g.decls {
         g.out.push_str(d);
         g.out.push('\n');
+    }
+    if f.shared_bytes > 0 {
+        let _ = writeln!(
+            g.out,
+            "@neo.lds = internal addrspace(3) global [{} x i8] poison, align 16",
+            f.shared_bytes
+        );
     }
     g.out.push_str(
         "\nattributes #0 = { \"amdgpu-no-dispatch-ptr\" \"amdgpu-no-queue-ptr\" \"amdgpu-no-implicitarg-ptr\" \

@@ -71,8 +71,7 @@ impl Gpu {
         block: [u32; 3],
         bos: &[&Buffer],
     ) -> Result<Duration, String> {
-        let lds_blocks = k.lds_bytes.div_ceil(512);
-        let rsrc2 = pm4::rsrc2(USER_SGPRS, [true, true, true], 2) | (lds_blocks << 15);
+        let rsrc2 = pm4::rsrc2(USER_SGPRS, [true, true, true], 2);
         self.launch_raw(k, params, groups, block, rsrc1(k.vgprs), rsrc2, 0, bos)
     }
 
@@ -107,6 +106,8 @@ impl Gpu {
         kernarg.write(0, &args);
         let mut user_data = vec![0u32; user_prefix as usize];
         user_data.extend([kernarg.va as u32, (kernarg.va >> 32) as u32]);
+        // LDS_SIZE in 512-byte blocks (an HSA descriptor leaves it to the dispatch packet).
+        let rsrc2 = rsrc2 | (k.lds_bytes.div_ceil(512) << 15);
         let d = pm4::Dispatch {
             code_va: code.va,
             rsrc1,

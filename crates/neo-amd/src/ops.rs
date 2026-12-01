@@ -31,6 +31,7 @@ pub static SOPK: &[(&str, u32)] = &[
     ("s_movk_i32", 0x0),
     ("s_addk_i32", 0xf),
     ("s_mulk_i32", 0x10),
+    ("s_waitcnt_vscnt", 0x17),
 ];
 
 pub static SOP1: &[(&str, u32)] = &[
@@ -201,6 +202,15 @@ pub static DS: &[(&str, u32)] = &[
     ("ds_read_b64", 0x76),
     ("ds_write_b128", 0xdf),
     ("ds_read_b128", 0xff),
+    ("ds_min_rtn_u32", 0x27),
+    ("ds_max_rtn_u32", 0x28),
+    ("ds_min_rtn_i32", 0x25),
+    ("ds_max_rtn_i32", 0x26),
+    ("ds_and_rtn_b32", 0x29),
+    ("ds_or_rtn_b32", 0x2a),
+    ("ds_xor_rtn_b32", 0x2b),
+    ("ds_wrxchg_rtn_b32", 0x2d),
+    ("ds_sub_rtn_u32", 0x21),
 ];
 
 pub static FLAT: &[(&str, u32)] = &[
@@ -218,4 +228,10 @@ pub static FLAT: &[(&str, u32)] = &[
     ("global_atomic_smin", 0x35),
     ("global_atomic_umax", 0x38),
     ("global_atomic_smax", 0x37),
+    ("global_atomic_and", 0x39),
+    ("global_atomic_or", 0x3a),
+    ("global_atomic_xor", 0x3b),
+    ("global_atomic_swap", 0x30),
+    ("global_atomic_sub", 0x33),
 ];
+

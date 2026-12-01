@@ -85,7 +85,10 @@ fn real_main() -> Result<(), String> {
             let lk = neo_amd::oracle::compile(&f, "gfx1036", std::path::Path::new("target/oracle"))?;
             use neo_amd::stress::*;
             let t0 = std::time::Instant::now();
-            let bufs = vec![vec![0xCDCD_CDCDu32; (w * h) as usize], words(&demo_mesh()), words(&stress_instances(&g)), words(&camera(w, h, time, &g))];
+            let bufs = vec![vec![0xCDCD_CDCDu32; (w * h) as usize], words(&demo_mesh()), words(&match std::env::var("NEO_AOSOA").ok().and_then(|v| v.parse().ok()) {
+                Some(gs) => stress_instances_aosoa(&g, gs),
+                None => stress_instances(&g),
+            }), words(&camera(w, h, time, &g))];
             println!("{} instances packed in {:?}", g.x * g.y * g.z, t0.elapsed());
             let scalars = [w, h, time.to_bits(), 0];
             let groups = [w.div_ceil(16), h.div_ceil(16), 1];

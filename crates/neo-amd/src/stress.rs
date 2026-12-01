@@ -47,6 +47,45 @@ fn quat_from_euler(pitch: f32, yaw: f32, roll: f32) -> [f32; 4] {
     ]
 }
 
+/// `stress_instances` repacked AoSoA with `group` lanes per group: each attribute is a stream
+/// (4-aligned, one after another) of groups of `group` elements.
+pub fn stress_instances_aosoa(g: &Grid, group: u32) -> Vec<u8> {
+    let aos = stress_instances(g);
+    let count = (g.x * g.y * g.z) as usize;
+    let gs = group as usize;
+    let padded = count.div_ceil(gs) * gs;
+    let fields = [(1u32, 2u32, 0usize, 12usize), (2, 3, 12, 16), (3, 1, 28, 8), (4, 4, 36, 4)];
+    let (attr_off, data_off) = (40usize, 112usize);
+    let mut streams = Vec::new();
+    let mut cursor = 0usize;
+    for f in &fields {
+        cursor = cursor.next_multiple_of(4);
+        streams.push(cursor);
+        cursor += padded * f.3;
+    }
+    let mut b = vec![0u8; data_off + cursor];
+    let header = [0x4948_454e, 2, 40, count as u32, 40, data_off as u32, 4, attr_off as u32, 2, group];
+    for (i, v) in header.into_iter().enumerate() {
+        put(&mut b, i * 4, v);
+    }
+    for (i, (sem, fmt, off, _)) in fields.iter().enumerate() {
+        let a = attr_off + i * 16;
+        put(&mut b, a, *sem);
+        put(&mut b, a + 4, *fmt);
+        put(&mut b, a + 8, streams[i] as u32);
+        put(&mut b, a + 12, *off as u32);
+    }
+    // The AoS blob's data also starts at byte 112.
+    for (i, (_, _, off, size)) in fields.iter().enumerate() {
+        for e in 0..count {
+            let src = 112 + e * 40 + off;
+            let dst = data_off + streams[i] + (e / gs) * gs * size + (e % gs) * size;
+            b[dst..dst + size].copy_from_slice(&aos[src..src + size]);
+        }
+    }
+    b
+}
+
 /// live-window's `create_stress_instances`, packed AoS: position f32x3 @0, rotation f32x4 @12,
 /// scale f32x2 @28, color u8x4 @36, stride 40.
 pub fn stress_instances(g: &Grid) -> Vec<u8> {

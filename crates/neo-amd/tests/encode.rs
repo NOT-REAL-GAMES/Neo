@@ -119,6 +119,25 @@ fn memory() {
         &["ds_write_b32 v3, v4 offset:16"],
     );
     check(|a| a.ds("ds_read_b32", 5, 3, 0, 0), &["ds_read_b32 v5, v3"]);
+    check(
+        |a| a.ds("ds_min_rtn_i32", 5, 3, 4, 8),
+        &["ds_min_rtn_i32 v5, v3, v4 offset:8"],
+    );
+    check(
+        |a| a.ds("ds_wrxchg_rtn_b32", 5, 3, 4, 0),
+        &["ds_wrxchg_rtn_b32 v5, v3, v4"],
+    );
+    check(
+        |a| a.global("global_atomic_swap", 7, 3, 4, Some(6), 0),
+        &["global_atomic_swap v7, v3, v4, s[6:7] glc"],
+    );
+    check(
+        |a| {
+            a.sopk("s_waitcnt_vscnt", Opnd::Null, 0);
+            a.sopp("s_barrier", 0);
+        },
+        &["s_waitcnt_vscnt null, 0x0", "s_barrier"],
+    );
 }
 
 #[test]
