@@ -53,7 +53,7 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Gpu {
     pub fn open_igpu() -> Result<Gpu, String> {
-        let dev = Device::open(crate::IGPU_RENDER_NODE)?;
+        let dev = Device::open(&crate::render_node()?)?;
         Ok(Gpu { dev })
     }
 

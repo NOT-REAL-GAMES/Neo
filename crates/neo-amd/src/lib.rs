@@ -19,5 +19,8 @@ pub(crate) mod ops;
 /// amd-direct's libdrm_amdgpu wrapper and PM4 compute packets.
 pub use amd_direct as hw;
 
-/// The Ryzen 7900X iGPU (gfx1036). Neo's AMD path never opens the NVIDIA card.
-pub const IGPU_RENDER_NODE: &str = "/dev/dri/by-path/pci-0000:6b:00.0-render";
+/// The AMD render node to open: `AMD_DIRECT_RENDER_NODE` when set, otherwise the only AMD DRM
+/// render node. Neo's AMD path never opens the NVIDIA card.
+pub fn render_node() -> Result<String, String> {
+    amd_direct::amdgpu::default_render_node()
+}
