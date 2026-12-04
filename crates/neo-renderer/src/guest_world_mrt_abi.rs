@@ -466,6 +466,11 @@ unsafe fn execute_batch<const N: usize, const D: usize>(
             }
             let gs = unsafe { slice::from_raw_parts(draw.gs, draw.gs_dwords) };
             let ps = unsafe { slice::from_raw_parts(draw.ps, draw.ps_dwords) };
+            let gs74df = gs.len() == 956 && ps.len() == 852;
+            if gs74df && (N != 5 || D != 1 || ace_source.is_some()) {
+                return Err(invalid("GS74DF requires a single five-target folded ACE draw"));
+            }
+            let folded_74df = gs74df && request.gs_user_data[10] & 0xf800_0000 == 0x5800_0000;
             let folded_93f3 = gs.len() == 964 && ps.len() == 1096
                 && request.gs_user_data[10] & 0xf800_0000 == 0x3800_0000;
             let request = guest_world_mrt::Request {
@@ -540,7 +545,9 @@ unsafe fn execute_batch<const N: usize, const D: usize>(
                             neo_amd::world_f7ca_mesh::select_group(gpu, selector, control)
                         },
                         select_f7ca_indexed_group: &mut |selector, control| {
-                            let select = if folded_93f3 {
+                            let select = if folded_74df {
+                                neo_amd::world_f7ca_mesh::select_74df_folded_group
+                            } else if folded_93f3 {
                                 neo_amd::world_f7ca_mesh::select_folded_group
                             } else {
                                 neo_amd::world_f7ca_mesh::select_indexed_group
@@ -553,7 +560,9 @@ unsafe fn execute_batch<const N: usize, const D: usize>(
                             )
                         },
                         check_f7ca_indexed_mesh: &mut |mesh, packed, width, attribute, token| {
-                            let check = if folded_93f3 {
+                            let check = if folded_74df {
+                                neo_amd::world_f7ca_mesh::check_74df_folded_indexed
+                            } else if folded_93f3 {
                                 neo_amd::world_f7ca_mesh::check_folded_indexed
                             } else {
                                 neo_amd::world_f7ca_mesh::check_indexed

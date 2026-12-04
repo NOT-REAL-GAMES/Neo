@@ -38,6 +38,17 @@ kernel fn world_93f3_folded_selector(global u32* result, u32 selector, u32 contr
     if ((control >> 15u) == 1u && first < 262144u) { result[0] = first; }
 }
 
+// The shift-two GS74DF still consumes one member when Fold publishes a count of one.
+kernel fn world_74df_folded_selector(global u32* result, u32 selector, u32 control, u32 check_control) {
+    if ((selector & 0xf8000000u) != 0x58000000u) { return; }
+    if (check_control == 0u) {
+        result[0] = (selector << 2u) & 0x1ffffffcu;
+        return;
+    }
+    let first: u32 = (control & 0x7fffu) << 4u;
+    if ((control >> 15u) == 1u && first < 262144u) { result[0] = first; }
+}
+
 // The bounded indexed route uses a nonnegative token: low16 is the mesh
 // cluster, high16 is the index of the original object remap DWORD.
 kernel fn world_f7ca_indexed_token(global u32* result, u32 token, u32 mesh_header, u32 remap_count) {

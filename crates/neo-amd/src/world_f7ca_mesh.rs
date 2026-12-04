@@ -81,6 +81,29 @@ pub fn select_folded_group(gpu: &Gpu, selector: u32, control: Option<u32>) -> Re
     Ok(value)
 }
 
+/// Checks the separate shift-two, one-folded-member path of GS74DF.
+pub fn select_74df_folded_group(
+    gpu: &Gpu,
+    selector: u32,
+    control: Option<u32>,
+) -> Result<u32, String> {
+    static KERNEL: OnceLock<Result<Kernel, String>> = OnceLock::new();
+    let kernel = KERNEL
+        .get_or_init(|| compile("world_74df_folded_selector"))
+        .as_ref()
+        .map_err(Clone::clone)?;
+    let value = select_group_value(gpu, kernel, selector, control)?;
+    let valid = if control.is_some() {
+        value < COMPACT_RECORDS && value.is_multiple_of(16)
+    } else {
+        value <= MAX_TAG_OFFSET && value.is_multiple_of(4)
+    };
+    if !valid {
+        return Err("GS74DF requires one shift-two folded member".into());
+    }
+    Ok(value)
+}
+
 fn select_group_value(
     gpu: &Gpu,
     kernel: &Kernel,
@@ -207,11 +230,34 @@ pub fn check_folded_indexed(
     )
 }
 
+/// Proves the original GS74DF one-cluster packed streams and atlas coordinates.
+pub fn check_74df_folded_indexed(
+    gpu: &Gpu,
+    mesh: &[u8],
+    packed: &[u8],
+    atlas_width: u32,
+    atlas_attribute: u32,
+    token: u32,
+) -> Result<(), String> {
+    if mesh.len() != 0x80 || packed.len() != 0x2c0 {
+        return Err("GS74DF mesh proof requires the captured 0x80 and 0x2c0 extents".into());
+    }
+    check_profile(
+        gpu,
+        mesh,
+        packed,
+        atlas_width,
+        &[atlas_attribute],
+        MeshMode::Folded74df(token),
+    )
+}
+
 enum MeshMode {
     Direct(u32),
     Inline(u32),
     Indexed(u32),
     FoldedIndexed(u32),
+    Folded74df(u32),
 }
 
 fn check_profile(
@@ -227,6 +273,7 @@ fn check_profile(
         MeshMode::Inline(points) => (points, 1, false, 0),
         MeshMode::Indexed(token) => (1, 0, true, token),
         MeshMode::FoldedIndexed(token) => (1, 1, true, token),
+        MeshMode::Folded74df(token) => (1, 2, true, token),
     };
     if !(1..=128).contains(&points)
         || (grouped != 0 && (points > 2 || attributes.len() != points as usize))
@@ -311,6 +358,7 @@ mod tests {
         super::compile("world_f7ca_group_selector").unwrap();
         super::compile("world_f7ca_indexed_selector").unwrap();
         super::compile("world_93f3_folded_selector").unwrap();
+        super::compile("world_74df_folded_selector").unwrap();
         super::compile("world_f7ca_indexed_token").unwrap();
         super::compile("world_f7ca_mesh").unwrap();
     }
