@@ -170,6 +170,7 @@
 #define NEO_RENDERER_HAS_GUEST_TILE_LIST_RASTER_SETUP 1
 #endif
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -2674,6 +2675,98 @@ int32_t neo_renderer_detile_guest_rgba8(uint32_t width, uint32_t height,
                                         const uint8_t* tiled, size_t tiled_size,
                                         uint8_t* rgba8, size_t rgba8_size,
                                         char* error, size_t error_cap);
+
+/* Direct drive: the guest's own draws and dispatches, run from guest memory mapped at guest
+ * GPU addresses. A handle is used from one thread at a time. Calls return 0 on success. */
+#define NEO_RENDERER_HAS_DIRECT 1
+typedef struct NeoDirect NeoDirect;
+typedef struct NeoDirectReg {
+    uint32_t offset;
+    uint32_t value;
+} NeoDirectReg;
+typedef struct NeoDirectProgram {
+    uint32_t pgm_lo;
+    uint32_t wave32;
+    uint64_t guest_va;
+    uint64_t hash;
+    const uint32_t* code;
+    size_t code_dwords;
+} NeoDirectProgram;
+typedef struct NeoDirectDraw {
+    const NeoDirectReg* context;
+    size_t context_count;
+    const NeoDirectReg* shader;
+    size_t shader_count;
+    const NeoDirectReg* uconfig;
+    size_t uconfig_count;
+    const NeoDirectProgram* programs;
+    size_t program_count;
+    uint32_t primitive_type;
+    uint32_t index_type;
+    uint32_t instances;
+    uint32_t initiator;
+    uint32_t launch; /* 0 auto, 1 indexed, 2 indirect, 3 indexed indirect */
+    uint32_t vertices;
+    uint64_t index_va;
+    uint32_t max_indices;
+    uint32_t indirect_body[4];
+    uint64_t indirect_base;
+} NeoDirectDraw;
+typedef struct NeoDirectDispatch {
+    NeoDirectProgram program;
+    uint32_t rsrc1;
+    uint32_t rsrc2;
+    uint32_t threads[3];
+    uint32_t start[3];
+    const NeoDirectReg* user;
+    size_t user_count;
+    uint32_t launch; /* 0 direct, 1 indirect */
+    uint32_t counts[3];
+    uint32_t initiator;
+    uint64_t args_va;
+} NeoDirectDispatch;
+typedef struct NeoDirectRange {
+    uint64_t address;
+    uint64_t bytes;
+} NeoDirectRange;
+typedef struct NeoDirectStats {
+    uint64_t draws;
+    uint64_t dispatches;
+    uint64_t submits;
+    uint64_t lowered;
+    uint64_t guest_bytes;
+    uint64_t guest_buffers;
+    uint64_t gpu_ns;
+} NeoDirectStats;
+NeoDirect* neo_direct_open(const char* node, char* error, size_t error_cap);
+/* Has hold and release called around every submission, from the thread that drives the
+ * handle. hold returns true once guest mappings can no longer change, until release; it must
+ * not wait. */
+void neo_direct_set_memory_guard(NeoDirect* direct, bool (*hold)(void), void (*release)(void));
+void neo_direct_close(NeoDirect* direct);
+int32_t neo_direct_sync_memory(NeoDirect* direct, const NeoDirectRange* ranges, size_t count,
+                               char* error, size_t error_cap);
+int32_t neo_direct_draw(NeoDirect* direct, const NeoDirectDraw* draw, char* error, size_t error_cap);
+int32_t neo_direct_dispatch(NeoDirect* direct, const NeoDirectDispatch* dispatch, char* error,
+                            size_t error_cap);
+void neo_direct_barrier(NeoDirect* direct);
+int32_t neo_direct_flush(NeoDirect* direct, char* error, size_t error_cap);
+/* bank: 0 context, 1 SH, 2 uconfig. */
+int32_t neo_direct_set(NeoDirect* direct, uint32_t bank, uint32_t offset, const uint32_t* values, size_t count,
+                       char* error, size_t error_cap);
+/* kind: 0 plain, 1 launches GPU work, 2 state replayed under key at each new submission. */
+int32_t neo_direct_packet(NeoDirect* direct, const uint32_t* words, size_t count, uint32_t kind, uint32_t key,
+                          char* error, size_t error_cap);
+int32_t neo_direct_bind(NeoDirect* direct, const NeoDirectProgram* program, uint32_t rsrc1, char* error,
+                        size_t error_cap);
+void neo_direct_reset_state(NeoDirect* direct);
+int32_t neo_direct_write(NeoDirect* direct, uint64_t va, const uint32_t* words, size_t count, char* error,
+                         size_t error_cap);
+int32_t neo_direct_copy(NeoDirect* direct, uint64_t source, uint64_t target, uint64_t bytes, char* error,
+                        size_t error_cap);
+int32_t neo_direct_read_surface(NeoDirect* direct, uint64_t base_va, uint32_t width, uint32_t height,
+                                uint32_t sw_mode, uint32_t* out, char* error, size_t error_cap);
+void neo_direct_stats(const NeoDirect* direct, NeoDirectStats* stats);
 
 #ifdef __cplusplus
 }

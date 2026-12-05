@@ -247,6 +247,8 @@ pub struct NeoRenderer {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod direct_abi;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod guest_alpha8_abi;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod guest_navigation_abi;
