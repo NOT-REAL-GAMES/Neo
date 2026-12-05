@@ -2,7 +2,7 @@ use crate::{
     Failure, GPU_ERROR, GUEST_RECTANGLE_DISABLE_BACKFACE_CULL, INVALID_ARGUMENT,
     NeoGuestRectangleRequest, guest_draw,
 };
-use neo_amd::hw::amdgpu::{Buffer, DOMAIN_GTT, Device};
+use neo_amd::hw::amdgpu::{Buffer, Context, DOMAIN_GTT, Device};
 use neo_amd::hw::guest_resources::{Access, BoundRange, GuestResources, GuestSpan};
 use neo_amd::hw::{gfx, tile};
 
@@ -157,7 +157,7 @@ pub fn execute(
     let mut pixel = device.alloc(4096, DOMAIN_GTT).map_err(gpu)?;
     geometry.dwords()[..gs.len()].copy_from_slice(&gs);
     pixel.dwords()[..ps.len()].copy_from_slice(&ps);
-    let context = device.context().map_err(gpu)?;
+    let context = draw_context(device).map_err(gpu)?;
     let cull = if request.reserved & GUEST_RECTANGLE_DISABLE_BACKFACE_CULL == 0 {
         gfx::RectangleCull::Back
     } else {
@@ -199,7 +199,31 @@ pub(super) fn data_range<'a, 'd>(range: BoundRange<'a, 'd>) -> gfx::NggDataRange
     }
 }
 
+/// The context for one draw. Draws that leave their completion to a later settle share one
+/// context, so the GPU runs them in the order they were submitted.
+pub(super) fn draw_context(device: &Device) -> Result<Context<'_>, String> {
+    if device.defers() {
+        device.ordered_context()
+    } else {
+        device.context()
+    }
+}
+
+/// The target for a draw over `rgba`: the caller's image itself when it can be wrapped, and
+/// otherwise a copy, which the draw has to wait for and read back before it returns.
 pub(super) fn target_with_image<'d>(
+    device: &'d Device,
+    layout: &gfx::LinearRgba8Target,
+    rgba: &[u8],
+) -> Result<Buffer<'d>, String> {
+    let target = copy_or_wrap_image(device, layout, rgba)?;
+    if !target_is_image(&target, rgba) {
+        device.set_defer(false);
+    }
+    Ok(target)
+}
+
+fn copy_or_wrap_image<'d>(
     device: &'d Device,
     layout: &gfx::LinearRgba8Target,
     rgba: &[u8],
@@ -267,8 +291,10 @@ pub(super) fn read_target_unless_wrapped(
     image: &[u8],
 ) -> Result<Option<Vec<u8>>, String> {
     if target_is_image(target, image) {
-        // Still establishes that no submission owns the pages.
-        target.try_bytes()?;
+        if !target.deferred() {
+            // Establishes that no submission owns the pages.
+            target.try_bytes()?;
+        }
         return Ok(None);
     }
     read_target(target, layout).map(Some)
@@ -305,6 +331,10 @@ pub(super) fn read_target_into(
         return Err("native target readback must cover the full image".into());
     }
     let wrapped = target_is_image(target, image);
+    if wrapped && target.deferred() {
+        // The caller settles the renderer before its CPU reads the image.
+        return Ok(());
+    }
     let source = target
         .try_bytes()?
         .get(..layout.byte_size() as usize)

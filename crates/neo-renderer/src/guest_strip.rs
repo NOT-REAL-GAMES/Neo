@@ -211,7 +211,8 @@ pub(super) fn execute(
         .iter()
         .map(|&(va, data)| (va, data.to_vec()))
         .collect();
-    for (sample, texture) in samples.iter().zip(textures) {
+    let mut uploads = Vec::with_capacity(samples.len());
+    for texture in textures.iter().take(samples.len()) {
         let data = texture
             .bytes
             .ok_or_else(|| invalid("missing guest strip texture bytes"))?;
@@ -225,13 +226,19 @@ pub(super) fn execute(
                 PixelSource::ResolvedRgba8(data)
             },
         };
-        let upload = if texture.kind == LINEAR_R8 {
-            TextureUpload::new_linear_r8(sample.words, source)
-        } else {
-            TextureUpload::new(sample.words, source)
-        }
-        .map_err(invalid)?;
-        let native = upload.bind(device).map_err(gpu)?;
+        let sample = &samples[uploads.len()];
+        uploads.push(
+            if texture.kind == LINEAR_R8 {
+                TextureUpload::new_linear_r8(sample.words, source)
+            } else {
+                TextureUpload::new(sample.words, source)
+            }
+            .map_err(invalid)?,
+        );
+    }
+    for (sample, upload) in samples.iter().zip(&uploads) {
+        // A full frame sampled by a strip is 33 MiB: it is read where it is when it can be.
+        let native = upload.bind_in_place(device).map_err(gpu)?;
         let replacement: [u8; 32] =
             std::array::from_fn(|i| native.descriptor[i / 4].to_le_bytes()[i % 4]);
         let views: Vec<_> = patched
@@ -279,7 +286,7 @@ pub(super) fn execute(
     let mut pixel = device.alloc(4096, DOMAIN_GTT).map_err(gpu)?;
     geometry.dwords()[..gs.len()].copy_from_slice(&gs);
     pixel.dwords()[..ps.len()].copy_from_slice(&ps);
-    let context = device.context().map_err(gpu)?;
+    let context = crate::guest_rectangle::draw_context(device).map_err(gpu)?;
     // Exact shader identities, sampler inputs and indirect reads were checked above.
     unsafe {
         gfx::draw_ngg_strip(

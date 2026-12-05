@@ -132,16 +132,18 @@ pub unsafe extern "C" fn neo_renderer_execute_guest_indexed(
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
-            let device = unsafe { &*renderer }.platform.device();
-            let image = unsafe { std::slice::from_raw_parts_mut(rgba, pixels) };
-            guest_indexed::execute(
-                device,
-                &inputs.request,
-                inputs.gs,
-                inputs.ps,
-                &inputs.snapshots,
-                image,
-            )
+            // Reads guest snapshots only, so it may follow unfinished draws.
+            unsafe { &*renderer }.platform.deferring_draw(false, |device| {
+                let image = unsafe { std::slice::from_raw_parts_mut(rgba, pixels) };
+                guest_indexed::execute(
+                    device,
+                    &inputs.request,
+                    inputs.gs,
+                    inputs.ps,
+                    &inputs.snapshots,
+                    image,
+                )
+            })
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         Err((UNAVAILABLE, "Neo requires Linux on x86-64".into()))

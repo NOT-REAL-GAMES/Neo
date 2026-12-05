@@ -134,6 +134,12 @@ pub fn execute(
             .map_err(gpu_error)?,
     };
     let wrapped = crate::guest_rectangle::target_is_image(&target, image);
+    if !wrapped {
+        device.set_defer(false);
+    } else if target.in_flight().map_err(gpu_error)? {
+        // Earlier draws into this image have not finished, and the clear below is a CPU write.
+        device.settle(std::time::Duration::from_secs(2)).map_err(gpu_error)?;
+    }
     let mut geometry = device.alloc(4096, DOMAIN_GTT).map_err(gpu_error)?;
     let mut pixel = device.alloc(4096, DOMAIN_GTT).map_err(gpu_error)?;
     let mut vertex_data = device
@@ -144,7 +150,7 @@ pub fn execute(
     geometry.dwords()[..gs.len()].copy_from_slice(&gs);
     pixel.dwords()[..ps.len()].copy_from_slice(&ps);
     vertex_data.bytes()[..vertex.len()].copy_from_slice(vertex);
-    let context = device.context().map_err(gpu_error)?;
+    let context = crate::guest_rectangle::draw_context(device).map_err(gpu_error)?;
     // The programs and their resource-derived read ranges were checked above.
     unsafe {
         gfx::draw_ngg(
@@ -164,8 +170,10 @@ pub fn execute(
     .map_err(gpu_error)?;
 
     if wrapped {
-        // Establishes that the draw has retired and no submission owns the pages.
-        target.try_bytes().map_err(gpu_error)?;
+        if !target.deferred() {
+            // Establishes that the draw has retired and no submission owns the pages.
+            target.try_bytes().map_err(gpu_error)?;
+        }
         return Ok(None);
     }
     let logical_pitch = request.width as usize * 4;

@@ -134,15 +134,17 @@ pub unsafe extern "C" fn neo_renderer_execute_guest_indexed_textured(
                 "invalid textured indexed renderer or image".into(),
             ));
         }
-        let device = unsafe { &*renderer }.platform.device();
-        let image = unsafe { std::slice::from_raw_parts_mut(rgba, pixels) };
-        guest_indexed_textured::execute(
-            device,
-            &args.request,
-            args.gs,
-            args.ps,
-            &args.inputs,
-            image,
-        )
+        // Reads guest snapshots only, so it may follow unfinished draws.
+        unsafe { &*renderer }.platform.deferring_draw(false, |device| {
+            let image = unsafe { std::slice::from_raw_parts_mut(rgba, pixels) };
+            guest_indexed_textured::execute(
+                device,
+                &args.request,
+                args.gs,
+                args.ps,
+                &args.inputs,
+                image,
+            )
+        })
     })
 }

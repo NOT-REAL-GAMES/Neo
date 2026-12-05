@@ -8,7 +8,8 @@ use neo_amd::image_run::image_params;
 use neo_amd::kernel::{Gpu, Kernel};
 use neo_amd::material_slots::{MaterialSlotProfile, material_slots};
 use neo_amd::table_walk::TableWalk;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::time::Duration;
 use std::fs;
 use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
@@ -20,6 +21,21 @@ pub struct Renderer {
     gpu: Gpu,
     diagnostic: Kernel,
     material_selection: RefCell<Option<MaterialSelection>>,
+    /// Set by the caller once it promises to call `settle` before its CPU touches an image a
+    /// draw was given. Draws into wrapped images may then return while the GPU still works.
+    deferred_draws: Cell<bool>,
+    /// The first failure of a draw that was settled on the way into another operation, kept
+    /// for the caller's next `settle`.
+    deferred_failure: RefCell<Option<String>>,
+}
+
+/// Lets the draws of one call leave their completion to `Renderer::settle`.
+pub(super) struct Deferring<'d>(&'d Device);
+
+impl Drop for Deferring<'_> {
+    fn drop(&mut self) {
+        self.0.set_defer(false);
+    }
 }
 
 struct MaterialSelection {
@@ -166,12 +182,107 @@ fn validate_guest_compute(
 }
 
 impl Renderer {
+    /// The device, with every deferred draw finished: whatever the caller does next may read
+    /// what those draws wrote.
+    #[track_caller]
     pub fn device(&self) -> &Device {
+        self.settle_quietly();
         &self.gpu.dev
     }
 
+    #[track_caller]
     pub(super) fn gpu(&self) -> &Gpu {
+        self.settle_quietly();
         &self.gpu
+    }
+
+    pub(super) fn set_deferred_draws(&self, enabled: bool) {
+        // NEO_RENDERER_WAIT_DRAWS=1 keeps every draw waiting for itself, for comparisons.
+        static WAIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let wait = *WAIT.get_or_init(|| std::env::var_os("NEO_RENDERER_WAIT_DRAWS").is_some());
+        self.deferred_draws.set(enabled && !wait);
+    }
+
+    /// The device for a draw that may return before the GPU finishes it. With `settle_first`
+    /// earlier deferred draws are finished on entry, for draws whose CPU side reads images.
+    #[track_caller]
+    pub(super) fn deferring(&self, settle_first: bool) -> (&Device, Deferring<'_>) {
+        if settle_first {
+            self.settle_quietly();
+        }
+        let dev = &self.gpu.dev;
+        dev.set_defer(self.deferred_draws.get() && self.deferred_failure.borrow().is_none());
+        (dev, Deferring(dev))
+    }
+
+    /// Runs a draw that may return before the GPU finishes it. A draw can fail only because an
+    /// unfinished one still holds something it needs, such as the GPU address of a guest page
+    /// that both map; it has submitted nothing then, so it runs again after a settle.
+    #[track_caller]
+    pub(super) fn deferring_draw<T>(
+        &self,
+        settle_first: bool,
+        draw: impl Fn(&Device) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let (device, deferring) = self.deferring(settle_first);
+        let unfinished = device.has_deferred();
+        let submitted = device.deferred_count();
+        match draw(device) {
+            Err((_, reason)) if unfinished && device.deferred_count() <= submitted => {
+                neo_amd::hw::trace::event(
+                    "draw_retry",
+                    &format!("\"reason\":{:?}", reason.chars().take(96).collect::<String>()),
+                );
+                drop(deferring);
+                self.settle()?;
+                let (device, _deferring) = self.deferring(false);
+                draw(device)
+            }
+            result => result,
+        }
+    }
+
+    /// Finishes the unfinished draws if one of them still writes memory that the coming draw
+    /// reads on the CPU. An image that the draw samples in place is read by the GPU, after the
+    /// draws that write it.
+    pub(super) fn settle_before_reading(&self, inputs: &[&[u8]]) {
+        let in_flight = |bytes: &&[u8]| {
+            // Sources of at least 1 MiB are sampled in place when they are wrapped already.
+            self.gpu
+                .dev
+                .user_memory_in_flight(bytes, bytes.len() >= 1 << 20)
+                .unwrap_or(true)
+        };
+        if self.gpu.dev.has_deferred() && inputs.iter().any(in_flight) {
+            self.settle_quietly();
+        }
+    }
+
+    /// Finishes every deferred draw and reports the first failure since the last call.
+    #[track_caller]
+    pub(super) fn settle(&self) -> Result<(), Failure> {
+        self.settle_quietly();
+        match self.deferred_failure.borrow_mut().take() {
+            Some(error) => Err((GPU_ERROR, error)),
+            None => Ok(()),
+        }
+    }
+
+    #[track_caller]
+    fn settle_quietly(&self) {
+        if !self.gpu.dev.has_deferred() {
+            return;
+        }
+        if neo_amd::hw::trace::enabled() {
+            let caller = std::panic::Location::caller();
+            neo_amd::hw::trace::event(
+                "settle_for",
+                &format!("\"file\":{:?},\"line\":{}", caller.file(), caller.line()),
+            );
+        }
+        if let Err(error) = self.gpu.dev.settle(Duration::from_secs(2)) {
+            self.deferred_failure.borrow_mut().get_or_insert(error);
+        }
     }
 
     pub(super) fn active_material_slots(
@@ -189,7 +300,7 @@ impl Renderer {
         {
             return Ok(previous.slots.clone());
         }
-        let slots = material_slots(&self.gpu, profile, frame, materials, samplers)
+        let slots = material_slots(self.gpu(), profile, frame, materials, samplers)
             .map_err(|error| (GPU_ERROR, format!("AMD material selection: {error}")))?;
         self.material_selection.replace(Some(MaterialSelection {
             profile,
@@ -213,6 +324,8 @@ impl Renderer {
             gpu: Gpu { dev },
             diagnostic,
             material_selection: RefCell::new(None),
+            deferred_draws: Cell::new(false),
+            deferred_failure: RefCell::new(None),
         })
     }
 
@@ -263,7 +376,7 @@ impl Renderer {
         output_dwords: usize,
     ) -> Result<Vec<u32>, Failure> {
         let (request, required) = validate_guest_compute(request, code, output_dwords)?;
-        let words = guest_compute::execute_fill(&self.gpu.dev, &request, code)
+        let words = guest_compute::execute_fill(self.device(), &request, code)
             .map_err(|e| (GPU_ERROR, format!("AMD guest compute: {e}")))?;
         if words.len() != required {
             return Err((
@@ -285,7 +398,12 @@ impl Renderer {
         vertex: &[u8],
         image: &mut [u8],
     ) -> Result<Option<Vec<u8>>, Failure> {
-        guest_draw::execute(&self.gpu.dev, request, gs, ps, vertex, image)
+        // The draw clears its image on the CPU first; it settles by itself if that image is
+        // still being drawn into.
+        let image = std::cell::RefCell::new(image);
+        self.deferring_draw(false, |device| {
+            guest_draw::execute(device, request, gs, ps, vertex, &mut image.borrow_mut())
+        })
     }
 }
 

@@ -456,6 +456,59 @@ pub extern "C" fn neo_renderer_abi_version() -> u32 {
     ABI_VERSION
 }
 
+/// Lets draws into caller images that are whole pages return while the GPU still runs them, so
+/// the caller can prepare its next draw meanwhile. A caller that enables this must call
+/// `neo_renderer_settle` before its own code reads, writes, frees or reuses any image or
+/// sampled image it passed to a draw; calls into this library settle by themselves where they
+/// need to. Off by default.
+///
+/// # Safety
+/// `renderer` must be a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn neo_renderer_set_deferred_draws(
+    renderer: *const NeoRenderer,
+    enabled: u32,
+) -> i32 {
+    if renderer.is_null() || !renderer.is_aligned() {
+        return INVALID_ARGUMENT;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let platform = &unsafe { &*renderer }.platform;
+        if enabled == 0 {
+            // Later draws wait for themselves; the ones in flight still need a settle.
+            platform.set_deferred_draws(false);
+        } else {
+            platform.set_deferred_draws(true);
+        }
+    }
+    OK
+}
+
+/// Waits for every draw that returned early and reports the first failure among them since
+/// the previous call. After it returns, the caller's images hold what the draws produced.
+///
+/// # Safety
+/// `renderer` must be a live handle. If supplied, the error buffer must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn neo_renderer_settle(
+    renderer: *const NeoRenderer,
+    error: *mut c_char,
+    error_cap: usize,
+) -> i32 {
+    call(error, error_cap, || {
+        if renderer.is_null() || !renderer.is_aligned() {
+            return Err((INVALID_ARGUMENT, "invalid renderer".into()));
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            unsafe { &*renderer }.platform.settle()
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        Err((UNAVAILABLE, "Neo requires Linux on x86-64".into()))
+    })
+}
+
 /// Sets the frame ID attached to subsequent native trace events. Zero means no frame.
 /// This is diagnostic metadata only; it does not affect scheduling or submission.
 #[unsafe(no_mangle)]
@@ -868,9 +921,11 @@ pub unsafe extern "C" fn neo_renderer_execute_guest_rectangle(
         {
             let gs = unsafe { gs.cast::<[u32; GS_DWORDS]>().read() };
             let ps = unsafe { ps.cast::<[u32; PS_DWORDS]>().read() };
-            let device = unsafe { &*renderer }.platform.device();
-            let image = unsafe { std::slice::from_raw_parts_mut(rgba8, pixels) };
-            guest_rectangle::execute(device, &request, &gs, &ps, &resources, image)
+            // Reads guest snapshots only, so it may follow unfinished draws.
+            unsafe { &*renderer }.platform.deferring_draw(false, |device| {
+                let image = unsafe { std::slice::from_raw_parts_mut(rgba8, pixels) };
+                guest_rectangle::execute(device, &request, &gs, &ps, &resources, image)
+            })
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         Err((UNAVAILABLE, "Neo requires Linux on x86-64".into()))
@@ -975,12 +1030,13 @@ pub unsafe extern "C" fn neo_renderer_execute_guest_composite(
         {
             let gs = unsafe { gs.cast::<[u32; GS_DWORDS]>().read() };
             let ps = unsafe { ps.cast::<[u32; PS_DWORDS]>().read() };
-            let device = unsafe { &*renderer }.platform.device();
             let previous = unsafe { std::slice::from_raw_parts(rgba8, pixels) };
             let sampled = unsafe { std::slice::from_raw_parts(sampled_rgba, texture) };
-            let image = guest_composite::execute(
-                device, &request, &gs, &ps, &resources, sampled, previous,
-            )?;
+            let platform = &unsafe { &*renderer }.platform;
+            platform.settle_before_reading(&[sampled]);
+            let image = platform.deferring_draw(false, |device| {
+                guest_composite::execute(device, &request, &gs, &ps, &resources, sampled, previous)
+            })?;
             // `None`: the draw rendered into the caller's pixels directly.
             if let Some(image) = image {
                 if image.len() != pixels {

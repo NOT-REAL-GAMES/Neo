@@ -226,7 +226,7 @@ pub(super) fn execute(
     let mut pixel = device.alloc(4096, DOMAIN_GTT).map_err(gpu)?;
     geometry.dwords()[..gs.len()].copy_from_slice(&gs);
     pixel.dwords()[..ps.len()].copy_from_slice(&ps);
-    let context = device.context().map_err(gpu)?;
+    let context = crate::guest_rectangle::draw_context(device).map_err(gpu)?;
     // Shader identities, all indirect reads, the selected sampler and texture
     // layout were verified. The original shared GS and PS roots are retained.
     unsafe {

@@ -7,6 +7,7 @@
 #define NEO_RENDERER_HAS_GUEST_DEPTH_PREFIX_INIT 1
 #define NEO_RENDERER_HAS_GUEST_HDR_RECT_ARGS 1
 #define NEO_RENDERER_HAS_GUEST_INDEXED 1
+#define NEO_RENDERER_HAS_DEFERRED_DRAWS 1
 #define NEO_RENDERER_HAS_GUEST_STRIP 1
 #define NEO_RENDERER_HAS_GUEST_CURVE 1
 #define NEO_RENDERER_HAS_GUEST_INDEXED_TEXTURED 1
@@ -1504,6 +1505,17 @@ uint32_t neo_renderer_abi_version(void);
 /* Diagnostic only: attach subsequent native trace events to this frame ID.
  * Zero means no frame. This never changes scheduling or submission. */
 void neo_renderer_set_trace_frame(uint64_t frame_id);
+
+/* Lets draws into caller images that are whole pages return while the GPU still runs
+ * them, so the caller can prepare its next draw meanwhile. A caller that enables this must
+ * call neo_renderer_settle before its own code reads, writes, frees or reuses any image or
+ * sampled image it passed to a draw. Calls into this library settle by themselves where they
+ * need to. Off by default. */
+int32_t neo_renderer_set_deferred_draws(const NeoRenderer* renderer, uint32_t enabled);
+
+/* Waits for every draw that returned early and reports the first failure among them since
+ * the previous call. Afterwards the caller's images hold what the draws produced. */
+int32_t neo_renderer_settle(const NeoRenderer* renderer, char* error, size_t error_cap);
 
 /* Set config.struct_size to sizeof(NeoRendererConfig) and config.abi_version to
  * NEO_RENDERER_ABI_VERSION. On failure, *out is NULL. The caller owns a successful

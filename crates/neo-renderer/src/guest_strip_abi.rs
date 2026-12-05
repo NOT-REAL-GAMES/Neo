@@ -180,17 +180,25 @@ pub unsafe extern "C" fn neo_renderer_execute_guest_strip(
                     "invalid strip renderer or color image".into(),
                 ));
             }
-            let device = unsafe { &*renderer }.platform.device();
             let previous = unsafe { std::slice::from_raw_parts(rgba, pixels) };
-            let image = guest_strip::execute(
-                device,
-                &inputs.request,
-                inputs.gs,
-                inputs.ps,
-                &inputs.snapshots,
-                &inputs.textures,
-                previous,
-            )?;
+            let platform = &unsafe { &*renderer }.platform;
+            let sampled: Vec<&[u8]> = inputs
+                .textures
+                .iter()
+                .filter_map(|texture| texture.bytes)
+                .collect();
+            platform.settle_before_reading(&sampled);
+            let image = platform.deferring_draw(false, |device| {
+                guest_strip::execute(
+                    device,
+                    &inputs.request,
+                    inputs.gs,
+                    inputs.ps,
+                    &inputs.snapshots,
+                    &inputs.textures,
+                    previous,
+                )
+            })?;
             // `None`: the draw rendered into the caller's pixels directly.
             if let Some(image) = image {
                 if image.len() != pixels {
