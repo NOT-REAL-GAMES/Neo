@@ -2776,8 +2776,11 @@ int32_t neo_direct_write(NeoDirect* direct, uint64_t va, const uint32_t* words, 
                          size_t error_cap);
 int32_t neo_direct_copy(NeoDirect* direct, uint64_t source, uint64_t target, uint64_t bytes, char* error,
                         size_t error_cap);
+/* meta_va is the surface's color-compression metadata, or 0; meta_bits are then the T# word 6
+ * fields below the metadata address (block sizes, pipe alignment, enable). */
 int32_t neo_direct_read_surface(NeoDirect* direct, uint64_t base_va, uint32_t width, uint32_t height,
-                                uint32_t sw_mode, uint32_t* out, char* error, size_t error_cap);
+                                uint32_t sw_mode, uint64_t meta_va, uint32_t meta_bits, uint32_t* out,
+                                char* error, size_t error_cap);
 void neo_direct_stats(const NeoDirect* direct, NeoDirectStats* stats);
 
 #ifdef __cplusplus

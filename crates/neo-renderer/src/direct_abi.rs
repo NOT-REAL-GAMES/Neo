@@ -256,7 +256,8 @@ pub unsafe extern "C" fn neo_direct_dispatch(
 /// `direct` is a live handle that no other call is using.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn neo_direct_barrier(direct: *mut NeoDirect) {
-    unsafe { &mut (*direct).0 }.sync();
+    // A failure here is a failed flush; the next call that returns a status reports it again.
+    let _ = unsafe { &mut (*direct).0 }.barrier();
 }
 
 /// # Safety
@@ -382,13 +383,16 @@ pub unsafe extern "C" fn neo_direct_read_surface(
     width: u32,
     height: u32,
     sw_mode: u32,
+    meta_va: u64,
+    meta_bits: u32,
     out: *mut u32,
     error: *mut c_char,
     error_cap: usize,
 ) -> i32 {
     let direct = unsafe { &mut (*direct).0 };
     let out = unsafe { std::slice::from_raw_parts_mut(out, width as usize * height as usize) };
-    unsafe { finish(direct.read_surface(base_va, width, height, sw_mode, out), error, error_cap) }
+    let meta = (meta_va != 0).then_some((meta_va, meta_bits));
+    unsafe { finish(direct.read_surface(base_va, width, height, sw_mode, meta, out), error, error_cap) }
 }
 
 /// # Safety
