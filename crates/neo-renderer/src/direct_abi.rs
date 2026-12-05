@@ -162,6 +162,15 @@ pub unsafe extern "C" fn neo_direct_set_memory_guard(
 }
 
 /// # Safety
+/// `direct` is a live handle that no other call is using; `epoch` stays callable for its lifetime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn neo_direct_set_memory_epoch(direct: *mut NeoDirect, epoch: unsafe extern "C" fn() -> u64) {
+    if let Some(direct) = unsafe { direct.as_mut() } {
+        direct.0.set_memory_epoch(epoch);
+    }
+}
+
+/// # Safety
 /// `direct` is a live handle that no other call is using; `memfd` stays open for its lifetime.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn neo_direct_set_backing(

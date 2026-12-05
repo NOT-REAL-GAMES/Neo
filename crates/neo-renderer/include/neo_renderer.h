@@ -2787,6 +2787,9 @@ void neo_direct_stats(const NeoDirect* direct, NeoDirectStats* stats);
 /* Gives the GPU the memory file behind the guest's shared memory (sealed against shrinking, size
  * in whole pages). Views of the file inside the guest window are then mapped from buffers of the
  * file itself, with no pinning of host mappings at each submission. */
+/* epoch returns a count that moves whenever the host's mappings change (after the change is in
+ * place). The host's mappings are then read again only when it has moved. */
+void neo_direct_set_memory_epoch(NeoDirect* direct, uint64_t (*epoch)(void));
 int32_t neo_direct_set_backing(NeoDirect* direct, int memfd, uint64_t size, char* error, size_t error_cap);
 
 #ifdef __cplusplus
