@@ -2749,6 +2749,8 @@ typedef struct NeoDirectStats {
     uint64_t guest_bytes;
     uint64_t guest_buffers;
     uint64_t gpu_ns;
+    uint64_t backing_bytes;
+    uint64_t backing_buffers;
 } NeoDirectStats;
 NeoDirect* neo_direct_open(const char* node, char* error, size_t error_cap);
 /* Has hold and release called around every submission, from the thread that drives the
@@ -2782,6 +2784,10 @@ int32_t neo_direct_read_surface(NeoDirect* direct, uint64_t base_va, uint32_t wi
                                 uint32_t sw_mode, uint64_t meta_va, uint32_t meta_bits, uint32_t* out,
                                 char* error, size_t error_cap);
 void neo_direct_stats(const NeoDirect* direct, NeoDirectStats* stats);
+/* Gives the GPU the memory file behind the guest's shared memory (sealed against shrinking, size
+ * in whole pages). Views of the file inside the guest window are then mapped from buffers of the
+ * file itself, with no pinning of host mappings at each submission. */
+int32_t neo_direct_set_backing(NeoDirect* direct, int memfd, uint64_t size, char* error, size_t error_cap);
 
 #ifdef __cplusplus
 }

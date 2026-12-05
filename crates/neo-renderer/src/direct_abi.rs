@@ -70,6 +70,8 @@ pub struct NeoDirectStats {
     pub guest_bytes: u64,
     pub guest_buffers: u64,
     pub gpu_ns: u64,
+    pub backing_bytes: u64,
+    pub backing_buffers: u64,
 }
 
 unsafe fn report(error: *mut c_char, cap: usize, message: &str) {
@@ -156,6 +158,26 @@ pub unsafe extern "C" fn neo_direct_set_memory_guard(
 ) {
     if let Some(direct) = unsafe { direct.as_mut() } {
         direct.0.set_memory_guard(hold, release);
+    }
+}
+
+/// # Safety
+/// `direct` is a live handle that no other call is using; `memfd` stays open for its lifetime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn neo_direct_set_backing(
+    direct: *mut NeoDirect,
+    memfd: std::ffi::c_int,
+    size: u64,
+    error: *mut c_char,
+    cap: usize,
+) -> i32 {
+    let Some(direct) = (unsafe { direct.as_mut() }) else { return 1 };
+    match direct.0.set_backing(memfd, size) {
+        Ok(()) => 0,
+        Err(message) => {
+            unsafe { report(error, cap, &message) };
+            1
+        }
     }
 }
 
@@ -409,6 +431,8 @@ pub unsafe extern "C" fn neo_direct_stats(direct: *const NeoDirect, stats: *mut 
             guest_bytes: s.guest_bytes,
             guest_buffers: s.guest_buffers,
             gpu_ns: s.gpu_ns,
+            backing_bytes: s.backing_bytes,
+            backing_buffers: s.backing_buffers,
         };
     }
 }
