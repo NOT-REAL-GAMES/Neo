@@ -1,0 +1,104 @@
+kernel fn mesh_quantization(global u32* scalars, global u32* previous, global u32* map,
+                            global u32* source, global u32* errors, u32 vertices,
+                            u32 previous_bytes, u32 delta_bytes, u32 source_bytes) {
+    let vertex: u32 = block_id().x * block_dim().x + thread_id().x;
+    if (vertex >= vertices) { return; }
+
+    let mode: u32 = source[27];
+    if (mode > 2u) {
+        atomicOr(&errors[0], 1u);
+        return;
+    }
+    let entry: u32 = map[vertex];
+    let index: u32 = entry & 0xffffu;
+    if (index >= scalars[0]) {
+        atomicOr(&errors[0], 2u);
+        return;
+    }
+    let delta: u32 = entry >> 16u;
+    if (delta != 0xffffu) {
+        let bias: u32 = scalars[15];
+        let fetch_end: u32 = delta * 6u + 6u;
+        if (fetch_end > delta_bytes || bias > (delta_bytes - fetch_end) / 2u) {
+            atomicOr(&errors[0], 4u);
+            return;
+        }
+    }
+
+    let table: u32 = scalars[6];
+    let record_end: u32 = index * 16u + 12u;
+    if (record_end > source_bytes || table > source_bytes - record_end || (table & 3u) != 0u) {
+        atomicOr(&errors[0], 8u);
+        return;
+    }
+    let previous_index: u32 = (source[(table + record_end - 4u) / 4u] >> 16u) - 1u;
+    if (previous_index < 0xffffu) {
+        let stride: u32 = previous[0] == 0u ? 12u : 8u;
+        let previous_end: u32 = 0x20u + (previous_index + 1u) * stride;
+        if (previous_end > previous_bytes) {
+            atomicOr(&errors[0], 16u);
+        }
+    }
+}
+
+kernel fn mesh_normals(global u32* scalars, global u32* positions, global u32* edges,
+                       global u32* map, global u32* errors, u32 vertices) {
+    let vertex: u32 = block_id().x * block_dim().x + thread_id().x;
+    if (vertex >= vertices) { return; }
+
+    if (positions[3] > 2u) {
+        atomicOr(&errors[0], 1u);
+        return;
+    }
+    let a: u32 = edges[vertex * 2u];
+    let b: u32 = edges[vertex * 2u + 1u];
+    let count: u32 = scalars[1];
+    if ((a & 0xffffu) >= count || (a >> 16u) >= count ||
+        (b & 0xffffu) >= count || (b >> 16u) >= count) {
+        atomicOr(&errors[0], 2u);
+    }
+    if ((map[vertex] & 0xffffu) >= scalars[0]) {
+        atomicOr(&errors[0], 4u);
+    }
+}
+
+kernel fn mesh_remap_destinations(global u32* records, global u32* written, global u32* errors,
+                                  u32 count, u32 slots) {
+    let lane: u32 = block_id().x * block_dim().x + thread_id().x;
+    if (lane >= count) { return; }
+    if ((records[lane * 4u + 3u] >> 24u) != 0xb6u) { return; }
+
+    let slot: u32 = (records[lane * 4u + 1u] >> 16u) - 1u;
+    if (slot >= slots) {
+        atomicOr(&errors[0], 1u);
+        return;
+    }
+    atomicOr(&written[slot / 32u], 1u << (slot & 31u));
+}
+
+kernel fn mesh_remap_results(global u32* records, global u32* written, global u32* before,
+                             global u32* after, global u32* errors, u32 count, u32 slots) {
+    let slot: u32 = block_id().x * block_dim().x + thread_id().x;
+    if (slot >= slots) { return; }
+
+    let value: u32 = after[slot];
+    if ((written[slot / 32u] & (1u << (slot & 31u))) == 0u) {
+        if (value != before[slot]) {
+            atomicOr(&errors[0], 1u);
+        }
+        return;
+    }
+    // The authenticated remap launch has fewer than 65536 source lanes.
+    let lane: u32 = value & 0xffffu;
+    if (lane >= count) {
+        atomicOr(&errors[0], 2u);
+        return;
+    }
+    let base: u32 = lane * 4u;
+    let source: u32 = records[base] >> 16u;
+    let high: u32 = source == 0xffffu ? source : source - 1u;
+    if ((records[base + 3u] >> 24u) != 0xb6u ||
+        (records[base + 1u] >> 16u) - 1u != slot || value != ((high << 16u) | lane)) {
+        atomicOr(&errors[0], 2u);
+    }
+}

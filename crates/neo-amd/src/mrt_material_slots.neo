@@ -1,0 +1,113 @@
+// AD33 and F2F1 use three inline textures and two independent baked fields.
+kernel fn mrt_material_slots(global u32* frame, global u32* materials, global u32* samplers,
+                             global u32* results, u32 material_count, u32 profile) {
+    let f2f1: bool = profile == 4u;
+    let capacity: u32 = f2f1 ? 12u : 60u;
+    let count: u32 = frame[0];
+    if (count == 0u || count > (f2f1 ? 3u : 19u) || count != material_count ||
+        frame[30] != 0u || frame[31] != count) {
+        results[0] = 1u;
+        return;
+    }
+    if (frame[4] != 256u || (profile != 3u && !f2f1)) {
+        results[0] = 2u;
+        return;
+    }
+    for (u32 slot = 0u; slot < 3u; ++slot) {
+        let texture: u32 = frame[8u + (f2f1 ? 4u : 8u) * slot];
+        if (texture == 0u || texture >= 131072u) {
+            results[0] = 3u;
+            return;
+        }
+        results[2u + slot] = texture;
+    }
+
+    // The measured F2F1 alpha row reads only its primary sampler when a
+    // preceding current row consumes it and its weight enables the sample.
+    u32 after_current = 0u;
+    for (u32 index = 0u; index < count; ++index) {
+        let offset: u32 = index * 76u;
+        let flags: u32 = materials[offset + 20u];
+        let consumed_alpha: bool = after_current != 0u && (flags & 4u) != 0u;
+        after_current = consumed_alpha ? 0u : 1u;
+        let f2f1_alpha: bool = f2f1 && consumed_alpha;
+        let weight: u32 = materials[offset + 43u] & 0x7fffffffu;
+        let allowed: u32 = f2f1 ? (f2f1_alpha ? 0xbc60821cu : 0xbc608204u) :
+                           ((flags & 4u) != 0u ? 0xbd609414u : 0x3d609414u);
+        if ((flags & allowed) != flags) {
+            results[0] = 7u;
+            return;
+        }
+        let roles: u32 = f2f1_alpha ? (weight != 0u && weight < 0x7f800000u ? 1u : 0u) : 2u;
+        for (u32 role = 0u; role < roles; ++role) {
+            let sampler: u32 = materials[offset + 22u + role];
+            if (sampler >= 128u) {
+                results[0] = 4u;
+                return;
+            }
+            let f2f1_slot_ok: bool = sampler == (role == 0u ? 11u : 14u) ||
+                                     (f2f1_alpha && sampler == 0u);
+            if (f2f1 && !f2f1_slot_ok) {
+                results[0] = 5u;
+                return;
+            }
+            let slot: u32 = sampler * 4u;
+            let mode: u32 = samplers[slot];
+            let mode_ok: bool = f2f1 ? mode == (sampler == 0u ? 0u : (role == 0u ? 0x36u : 0x12u)) :
+                (role == 0u ? (mode == 0u || mode == 0x06u || mode == 0x30u || mode == 0x36u) :
+                 (mode == 0x02u || mode == 0x12u));
+            if (!mode_ok || samplers[slot + 1u] != 0x00fff000u ||
+                samplers[slot + 2u] != 0x0a500000u || samplers[slot + 3u] != 0u) {
+                results[0] = 5u;
+                return;
+            }
+        }
+    }
+
+    u32 used = 3u;
+    u32 index = 0u;
+    while (index < count) {
+        let current: u32 = index * 76u;
+        let flags: u32 = materials[current + 20u];
+        if (!f2f1 && (flags & 4u) != 0u) {
+            results[0] = 8u;
+            return;
+        }
+        index += 1u;
+        let following: u32 = index * 76u;
+        u32 lookahead = 0u;
+        if (index < count && (materials[following + 20u] & 4u) != 0u) {
+            let weight: u32 = materials[following + 43u] & 0x7fffffffu;
+            if (weight >= 0x7f800000u) {
+                results[0] = 9u;
+                return;
+            }
+            lookahead = weight != 0u ? 1u : 0u;
+            index += 1u;
+        }
+        let first_baked: u32 = f2f1 ? 0x00200000u : 0x00400000u;
+        let second_baked: u32 = f2f1 ? 0x00400000u : 0x01000000u;
+        for (u32 sample = 0u; sample < 4u; ++sample) {
+            let enabled: bool = sample == 0u ? lookahead != 0u : sample == 1u ||
+                                (sample == 2u && (flags & first_baked) == 0u) ||
+                                (sample == 3u && (flags & second_baked) == 0u);
+            if (enabled) {
+                let row: u32 = sample == 0u ? following : current;
+                let field: u32 = sample < 2u ? 0u : (f2f1 ? 4u : 8u) * (sample - 1u);
+                let texture: u32 = materials[row + field];
+                if (texture == 0u || texture >= 131072u) {
+                    results[0] = 3u;
+                    return;
+                }
+                if (used >= capacity) {
+                    results[0] = 6u;
+                    return;
+                }
+                results[used + 2u] = texture;
+                used += 1u;
+            }
+        }
+    }
+    results[1] = used;
+    results[0] = 0u;
+}

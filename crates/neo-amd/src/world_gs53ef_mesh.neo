@@ -1,0 +1,99 @@
+// The original mode-0x10 point consumes one nonnegative compact token.
+kernel fn world_gs53ef_mesh(global u32* list, global u32* mesh, global u32* packed,
+                            global u32* remap, global u32* current, global u32* previous,
+                            global u32* result, u32 mesh_bytes, u32 packed_bytes) {
+    let token: u32 = list[0];
+    let cluster: u32 = token & 0xffffu;
+    let remap_index: u32 = token >> 16u;
+    let clusters: u32 = mesh[0] & 0x1ffffu;
+    let primitives: u32 = mesh[1];
+    let primitive_base: u32 = 12u + 16u * clusters;
+    if (token >= 0x80000000u || cluster >= clusters || remap_index >= 8192u ||
+        primitive_base > mesh_bytes || primitives > (mesh_bytes - primitive_base) / 4u) {
+        result[0] = 1u;
+        return;
+    }
+    // Both transform views have exactly one row. Its mask row is also zero.
+    if ((remap[remap_index] & 0xffffu) != 0u) {
+        result[0] = 2u;
+        return;
+    }
+    for (u32 word = 0u; word < 12u; ++word) {
+        if ((current[word] & 0x7f800000u) == 0x7f800000u ||
+            (previous[word] & 0x7f800000u) == 0x7f800000u) {
+            result[0] = 2u;
+            return;
+        }
+    }
+    let counts: u32 = mesh[3u + cluster * 4u];
+    let offsets: u32 = mesh[4u + cluster * 4u];
+    let vertices: u32 = (counts & 127u) + 1u;
+    let triangles: u32 = ((counts >> 7u) & 127u) + 1u;
+    let first_triangle: u32 = (offsets >> 16u) | ((counts << 1u) & 0x10000u);
+    let first_vertex: u32 = (offsets & 0xffffu) | ((counts << 2u) & 0x10000u);
+    let vertex_base: u32 = primitive_base + primitives * 4u + first_vertex * 2u;
+    if (first_triangle + triangles > primitives ||
+        ((vertex_base + vertices * 2u + 3u) & 0xfffffffcu) > mesh_bytes) {
+        result[0] = 3u;
+        return;
+    }
+    for (u32 triangle = 0u; triangle < triangles; ++triangle) {
+        let indices: u32 = mesh[primitive_base / 4u + first_triangle + triangle];
+        if ((indices & 127u) >= vertices || ((indices >> 7u) & 127u) >= vertices ||
+            ((indices >> 14u) & 127u) >= vertices) {
+            result[0] = 3u;
+            return;
+        }
+    }
+    let color_unorm: bool = (packed[1] & 15u) == 6u;
+    let uv_float: bool = (packed[3] & 15u) == 2u;
+    for (u32 lane = 0u; lane < vertices; ++lane) {
+        let pointer: u32 = vertex_base + 2u * lane;
+        let pair: u32 = mesh[pointer / 4u];
+        let vertex: u32 = ((pointer & 2u) == 0u ? pair : pair >> 16u) & 0xffffu;
+        for (u32 slot = 0u; slot < 4u; ++slot) {
+            let record: u32 = packed[slot];
+            let stride: u32 = (record >> 3u) & 60u;
+            let offset: u32 = ((record >> 7u) & 0xfffffffcu) + vertex * stride;
+            let width: u32 = slot == 1u && !color_unorm ? 12u :
+                             (slot == 0u || (slot == 3u && uv_float) ? 8u : 4u);
+            if (stride < width || offset + width > packed_bytes) {
+                result[0] = 4u;
+                return;
+            }
+            // The 256-wide original atlas has a single row. UNORM blue
+            // always rounds to [0,255]. The raw float blue at +8 needs proof.
+            if (slot == 1u && !color_unorm) {
+                let blue: u32 = packed[offset / 4u + 2u];
+                if (blue != 0x80000000u && blue > 0x3f800000u) {
+                    result[0] = 5u;
+                    return;
+                }
+            }
+        }
+    }
+    result[0] = 0u;
+}
+
+// Both original shader loops select the row's texture before evaluating its
+// contribution. Keep checked rows separate from the unwritten sentinel.
+kernel fn world_gs53ef_decal_slots(global u32* wind, global u32* decals, global u32* result,
+                                  u32 texture_slots) {
+    let current: u32 = wind[0];
+    let previous: u32 = wind[170u];
+    if (current > 4u || previous > 2u) {
+        result[0] = 1u;
+        return;
+    }
+    for (u32 row = 0u; row < 4u; ++row) {
+        if (row < current || (row >= previous && row < previous * 2u)) {
+            let slot: u32 = decals[row * 36u + 35u];
+            if (slot >= texture_slots) {
+                result[0] = 2u;
+                return;
+            }
+            result[1u + row] = slot;
+        }
+    }
+    result[0] = 0u;
+}

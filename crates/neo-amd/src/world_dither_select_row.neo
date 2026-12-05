@@ -1,0 +1,15 @@
+// Each step sees only the immutable word requested for that step of GS49E1.
+kernel fn world_dither_select_row(global u32* result, u32 record, u32 step) {
+    if (step == 0u) {
+        if (record < 20000u) { result[0] = record; }
+        return;
+    }
+    if (step == 1u) {
+        let row: u32 = record >> 16u;
+        if (row < 10000u) { result[0] = row; }
+        return;
+    }
+    if (step == 2u && (record & 0x7f800000u) != 0x7f800000u) {
+        result[0] = (record & 0x7fffffffu) == 0u ? 0u : 1u;
+    }
+}

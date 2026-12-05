@@ -1,0 +1,59 @@
+// Indexed foliage world draws. Check the original DMA indices and all selected
+// instance, image, and scene records before the authenticated GFX launch.
+kernel fn world_indexed(
+    global u32* indices, global u32* packed, global u32* remap, global u32* wind,
+    global u32* layers, global u32* draw_constants, global u32* result,
+    u32 index_count, u32 vertex_limit, u32 packed_bytes, u32 instance_count, u32 model_count,
+    u32 particle_rows, u32 layer_rows, u32 staged_layer_rows, u32 texture_records
+) {
+    let header: u32 = packed[0];
+    let first: u32 = (header >> 7u) & 0xfffffffcu;
+    let stride: u32 = (header >> 3u) & 60u;
+    for (u32 i = 0u; i < index_count; ++i) {
+        let word: u32 = indices[i >> 1u];
+        let vertex: u32 = (word >> ((i & 1u) << 4u)) & 0xffffu;
+        if (vertex >= vertex_limit || first + stride * vertex + 12u > packed_bytes) {
+            result[1] = i;
+            result[0] = 2u;
+            return;
+        }
+    }
+    u32 model_mask = 0u;
+    for (u32 i = 0u; i < instance_count; ++i) {
+        let model: u32 = remap[i] & 0xffffu;
+        if (model >= model_count) {
+            result[1] = i;
+            result[0] = 3u;
+            return;
+        }
+        model_mask |= 1u << model;
+    }
+    let layer_count: u32 = wind[0];
+    let particle_count: u32 = wind[71]; // source +0x11c
+    if (layer_count > layer_rows || layer_count > staged_layer_rows || particle_count > particle_rows) {
+        result[0] = 4u;
+        return;
+    }
+    for (u32 i = 0u; i < 3u; ++i) {
+        let slot: u32 = draw_constants[14u + i]; // source +0x38, +0x3c, +0x40
+        if (slot >= texture_records) {
+            result[1] = i;
+            result[0] = 5u;
+            return;
+        }
+        result[4u + i] = slot;
+    }
+    for (u32 i = 0u; i < layer_count; ++i) {
+        let slot: u32 = layers[36u * i + 35u]; // row stride 0x90 and field +0x8c
+        if (slot >= texture_records) {
+            result[1] = i;
+            result[0] = 6u;
+            return;
+        }
+        result[7u + i] = slot;
+    }
+    result[1] = model_mask;
+    result[2] = particle_count;
+    result[3] = layer_count;
+    result[0] = 0u;
+}

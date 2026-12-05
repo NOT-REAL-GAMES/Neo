@@ -1,0 +1,10 @@
+kernel fn diagnostic(global u32* pixels, u32 width, u32 height) {
+    let x: u32 = block_id().x * block_dim().x + thread_id().x;
+    let y: u32 = block_id().y * block_dim().y + thread_id().y;
+    if (x >= width || y >= height) { return; }
+
+    let red: u32 = 4u * x;
+    let green: u32 = 4u * y;
+    let blue: u32 = 4u * (x ^ y) + 3u;
+    pixels[y * width + x] = red | (green << 8u) | (blue << 16u) | 0xff000000u;
+}

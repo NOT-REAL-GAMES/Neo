@@ -1,0 +1,125 @@
+// Direct GS AF1A and D65A. Each invocation proves one NGG cluster and publishes
+// its checked skin-palette rows. The two palettes have separate U8 joint slots.
+kernel fn world_palette(global u32* mesh, global u32* packed, global u32* controls,
+                        global u32* result, u32 mesh_bytes, u32 packed_bytes,
+                        u32 points, u32 profile, u32 palette_count, u32 texture_width,
+                        u32 atlas_selector) {
+    let point: u32 = thread_id().x;
+    if (point >= points) { return; }
+
+    let mesh_clusters: u32 = mesh[0] & 0x1ffffu;
+    let primitives: u32 = mesh[1];
+    let primitive_base: u32 = 12u + mesh_clusters * 16u;
+    if (mesh_clusters != points || primitive_base > mesh_bytes ||
+        primitives > (mesh_bytes - primitive_base) / 4u) {
+        result[point] = 1u;
+        return;
+    }
+    let cluster_word: u32 = 3u + point * 4u;
+    let h0: u32 = mesh[cluster_word];
+    let h1: u32 = mesh[cluster_word + 1u];
+    let triangle_count: u32 = ((h0 >> 7u) & 127u) + 1u;
+    let vertex_count: u32 = (h0 & 127u) + 1u;
+    let first_triangle: u32 = (h1 >> 16u) | ((h0 << 1u) & 0x10000u);
+    if (first_triangle + triangle_count > primitives) {
+        result[point] = 2u;
+        return;
+    }
+    for (u32 i = 0u; i < triangle_count; ++i) {
+        let triangle: u32 = mesh[primitive_base / 4u + first_triangle + i];
+        if ((triangle & 127u) >= vertex_count || ((triangle >> 7u) & 127u) >= vertex_count ||
+            ((triangle >> 14u) & 127u) >= vertex_count) {
+            result[point] = 3u;
+            return;
+        }
+    }
+    let vertex_index: u32 = (h1 & 0xffffu) | ((h0 << 2u) & 0x10000u);
+    let index_base: u32 = primitive_base + primitives * 4u + vertex_index * 2u;
+    if (index_base + vertex_count * 2u > (mesh_bytes & 0xfffffffcu)) {
+        result[point] = 4u;
+        return;
+    }
+
+    let uv_mode: u32 = packed[3] & 15u;
+    let float_uv: bool = profile == 1u && uv_mode == 2u;
+    if ((packed[0] & 15u) != 2u || (packed[1] & 15u) != 6u ||
+        (packed[2] & 15u) != 1u || (uv_mode != 8u && !float_uv) ||
+        (profile == 0u && (packed[4] & 15u) != 8u) ||
+        (packed[6] & 15u) != 6u || (packed[8] & 15u) != 5u || packed[27] > 2u) {
+        result[point] = 5u;
+        return;
+    }
+    for (u32 i = 24u; i < 32u; ++i) {
+        if (i != 27u && (packed[i] & 0x7f800000u) == 0x7f800000u) {
+            result[point] = 5u;
+            return;
+        }
+    }
+    let selector: u32 = atlas_selector & 0x7fffffffu;
+    let fragment: u32 = texture_width & 7u;
+    let atlas_rows: u32 = texture_width >> (8u - fragment);
+    if ((selector != 0u && selector != atlas_selector) || selector >= 0x47800000u ||
+        atlas_rows == 0u) {
+        result[point] = 6u;
+        return;
+    }
+    let exponent: u32 = selector >> 23u;
+    let row: u32 = exponent < 127u ? 0u : ((selector & 0x7fffffu) | 0x800000u) >> (150u - exponent);
+    let row_base: u32 = (256u >> fragment) * (row < atlas_rows ? row : atlas_rows - 1u);
+    if (controls[2] > 1u) {
+        result[point] = 7u;
+        return;
+    }
+
+    for (u32 i = 0u; i < vertex_count; ++i) {
+        let address: u32 = index_base + i * 2u;
+        let pair: u32 = mesh[address >> 2u];
+        let vertex: u32 = ((address & 2u) == 0u ? pair : pair >> 16u) & 0xffffu;
+        u32 blue = 0u;
+        u32 weights = 0u;
+        u32 joints = 0u;
+        for (u32 slot = 0u; slot <= 8u; ++slot) {
+            if (slot != 5u && slot != 7u && (profile == 0u || slot != 4u)) {
+                let word: u32 = packed[slot];
+                // D65A mode 2 reads two binary32 UVs. Mode 8 reads two packed SNORM16 values.
+                let width: u32 = (slot == 0u || (slot == 3u && float_uv)) ? 8u : 4u;
+                let stride: u32 = (word >> 3u) & 60u;
+                let offset: u32 = ((word >> 7u) & 0xfffffffcu) + vertex * stride;
+                if (stride < width || offset + width > packed_bytes) {
+                    result[point] = 8u;
+                    return;
+                }
+                if (slot == 3u && float_uv &&
+                    ((packed[offset / 4u] & 0x7f800000u) == 0x7f800000u ||
+                     (packed[offset / 4u + 1u] & 0x7f800000u) == 0x7f800000u)) {
+                    result[point] = 5u;
+                    return;
+                }
+                if (slot == 1u) { blue = (packed[offset / 4u] >> 16u) & 255u; }
+                if (slot == 6u) { weights = packed[offset / 4u]; }
+                if (slot == 8u) { joints = packed[offset / 4u]; }
+            }
+        }
+        if (row_base + blue >= texture_width) {
+            result[point] = 6u;
+            return;
+        }
+        for (u32 which = 0u; which <= controls[2]; ++which) {
+            let bias: u32 = controls[which];
+            for (u32 lane = 0u; lane < 4u; ++lane) {
+                let shift: u32 = lane * 8u;
+                if (lane == 0u || ((weights >> shift) & 255u) != 0u) {
+                    let joint: u32 = (joints >> shift) & 255u;
+                    if (joint >= palette_count || bias >= palette_count - joint) {
+                        result[point] = 9u;
+                        return;
+                    }
+                    // Each slot is uniquely associated with one absolute row, even
+                    // when multiple clusters reach the same current or prior joint.
+                    atomicOr(&result[128u + which * 256u + joint], bias + joint + 1u);
+                }
+            }
+        }
+    }
+    result[point] = 0u;
+}

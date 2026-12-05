@@ -1,0 +1,90 @@
+// Fullscreen material selection. Exactly one invocation owns this result record.
+kernel fn active_material_slots(global u32* frame, global u32* materials, global u32* samplers,
+                                global u32* results, u32 material_count, u32 profile) {
+    let count: u32 = frame[0];
+    let side: u32 = frame[4];
+    let start: u32 = frame[30];
+    let end: u32 = frame[31];
+    if (start >= end || end > count || count != material_count || count > 19u) {
+        results[0] = 1u;
+        return;
+    }
+    let inline_slot: u32 = frame[8];
+    if (side != 256u && (profile != 0u || side != 2048u)) {
+        results[0] = 2u;
+        return;
+    }
+    if (inline_slot == 0u || inline_slot >= 131072u) {
+        results[0] = 3u;
+        return;
+    }
+    results[2] = inline_slot;
+    let used: u32 = 1u;
+    if (profile != 0u) {
+        let inline_secondary: u32 = frame[profile == 1u ? 16u : 12u];
+        if (inline_secondary == 0u || inline_secondary >= 131072u) {
+            results[0] = 3u;
+            return;
+        }
+        results[3] = inline_secondary;
+        used += 1u;
+    }
+    let index: u32 = start;
+    while (index < end) {
+        let current: u32 = index * 76u;
+        let next: u32 = index + 1u;
+        let next_row: u32 = next * 76u;
+        let lookahead: u32 = 0u;
+        index = next;
+        // The shader uses the table count for lookahead, even beyond `end`.
+        if (next < count) {
+            if ((materials[next_row + 20u] & 4u) != 0u) {
+                index += 1u;
+                lookahead = (materials[next_row + 43u] & 0x7fffffffu) != 0u ? 1u : 0u;
+            }
+        }
+        let flags: u32 = materials[current + 20u];
+        let primary: u32 = ((flags & 0x100000u) == 0u &&
+                            ((flags & 0x2000000u) == 0u || materials[current] != 0u)) ? 1u : 0u;
+        // A baked secondary target has a separate flag and does not depend on
+        // whether the primary target sampled this row.
+        let secondary: u32 = ((profile == 1u && (flags & 0x400000u) == 0u) ||
+                              (profile == 2u && (flags & 0x200000u) == 0u)) ? 1u : 0u;
+        for (u32 sample = 0u; sample < 3u; ++sample) {
+            let selected: u32 = sample == 0u ? lookahead : (sample == 1u ? primary : secondary);
+            if (selected != 0u) {
+                let row: u32 = sample == 0u ? next_row : current;
+                let secondary_offset: u32 = profile == 1u ? 8u : 4u;
+                let texture_offset: u32 = sample == 2u ? secondary_offset : 0u;
+                let texture: u32 = materials[row + texture_offset];
+                if (texture == 0u || texture >= 131072u) {
+                    results[0] = 3u;
+                    return;
+                }
+                let normal: u32 = sample == 2u && profile == 2u ? 1u : 0u;
+                let sampler: u32 = materials[row + 22u + normal];
+                if (sampler >= 128u) {
+                    results[0] = 4u;
+                    return;
+                }
+                let slot: u32 = sampler * 4u;
+                let address_mode: u32 = samplers[slot];
+                let clamp: u32 = normal != 0u ? 0x12u : 0x36u;
+                let wrap: u32 = normal == 0u && sampler == 0u && address_mode == 0u ? 1u : 0u;
+                if ((address_mode != clamp && wrap == 0u) || samplers[slot + 1u] != 0x00fff000u ||
+                    samplers[slot + 2u] != 0x0a500000u || samplers[slot + 3u] != 0u) {
+                    results[0] = 5u;
+                    return;
+                }
+                if (used >= 40u) {
+                    results[0] = 6u;
+                    return;
+                }
+                results[used + 2u] = texture;
+                used += 1u;
+            }
+        }
+    }
+    results[1] = used;
+    results[0] = 0u;
+}

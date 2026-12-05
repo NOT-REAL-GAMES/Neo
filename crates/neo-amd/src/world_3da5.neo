@@ -1,0 +1,57 @@
+// Validate only the scalar address paths reached by original PS3DA5.
+kernel fn world_3da5_lookup(global u32* result, u32 role, u32 a, u32 b, u32 c, u32 bound) {
+    u32 offset = 0u;
+    if (role == 0u) {
+        if (a >= bound / 48u) { return; }
+        offset = a * 48u;
+    } else if (role == 1u) {
+        let row: u32 = a & 0xffffu;
+        if (row >= bound / 0x4cu) { return; }
+        offset = row * 0x4cu;
+    } else if (role == 2u) {
+        // The active branch requires scene bit 0 and a clear row bit 4.
+        if (bound != 1u || ((a & 1u) != 0u && (b & 16u) == 0u && c != 0u)) { return; }
+    } else {
+        return;
+    }
+    result[1] = offset;
+    result[0] = 0u;
+}
+
+kernel fn world_3da5_textures(global u32* material, global u32* result,
+                              u32 scale_x, u32 scale_y, u32 gradient, u32 shadow, u32 texture_count,
+                              u32 check_layer, u32 direct_layer, u32 high_remap) {
+    let disabled: bool = scale_x == 0x41c00000u && scale_y == 0x41c00000u;
+    if ((scale_x & 0x7fffffffu) >= 0x7f800000u ||
+        (scale_y & 0x7fffffffu) >= 0x7f800000u ||
+        (!disabled && (gradient & 0x7fffffffu) != 0u)) {
+        result[0] = 1u;
+        return;
+    }
+    if (check_layer != 0u && !disabled) {
+        // B402 compares the override as float before truncation. In the packed
+        // branch, any pair's high bit becomes bit 5 of the selected layer.
+        let magnitude: u32 = direct_layer & 0x7fffffffu;
+        let direct: bool = direct_layer == magnitude || magnitude == 0u;
+        if (magnitude >= 0x7f800000u || (direct && magnitude >= 0x42000000u) ||
+            (!direct && (high_remap & 0xaaaaaaaau) != 0u)) {
+            result[0] = 3u;
+            return;
+        }
+    }
+    result[1] = material[0];
+    result[2] = material[1];
+    result[3] = disabled ? 0u : material[3];
+    result[4] = material[4];
+    result[5] = material[5];
+    for (u32 i = 1u; i <= 5u; ++i) {
+        let slot: u32 = result[i];
+        if ((i != 3u || !disabled) && (slot == 0u || slot >= texture_count)) {
+            result[0] = 2u;
+            return;
+        }
+    }
+    result[6] = shadow & 1u;
+    result[7] = disabled ? 0u : 1u;
+    result[0] = 0u;
+}

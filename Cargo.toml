@@ -5,6 +5,7 @@ members = [
     "crates/neo-amd",
     "crates/neo-amd-window",
     "crates/neo-lang",
+    "crates/neo-renderer",
     "crates/neo-runtime",
     "examples/friendly-demo",
     "examples/live-window",

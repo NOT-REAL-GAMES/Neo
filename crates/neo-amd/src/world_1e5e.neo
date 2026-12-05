@@ -1,0 +1,88 @@
+// Only the original PS1E5E frame-object and tint table rows are selected here.
+kernel fn world_1e5e_lookup(global u32* result, u32 role, u32 word, u32 bound) {
+    u32 offset = 0u;
+    if (role == 0u) {
+        if (word >= bound / 48u) { return; }
+        offset = word * 48u;
+    } else if (role == 1u) {
+        let row: u32 = word >> 16u;
+        if (row >= bound / 24u) { return; }
+        offset = row * 24u;
+    } else {
+        return;
+    }
+    result[1u] = offset;
+    result[0u] = 0u;
+}
+
+kernel fn world_1e5e_textures(global u32* snapshot, global u32* result,
+                               u32 scale_x, u32 scale_y, u32 direct_layer, u32 gradient,
+                               u32 packed0, u32 packed1, u32 packed2,
+                               u32 shadow, u32 texture_count) {
+    let disabled: bool = scale_x == 0x41c00000u && scale_y == 0x41c00000u;
+    if ((scale_x & 0x7fffffffu) >= 0x7f800000u ||
+        (scale_y & 0x7fffffffu) >= 0x7f800000u) {
+        result[0u] = 1u;
+        return;
+    }
+    u32 last_layer = 0u;
+    let gradient_bits: u32 = gradient & 0x7fffffffu;
+    if (!disabled) {
+        let magnitude: u32 = direct_layer & 0x7fffffffu;
+        if (magnitude >= 0x7f800000u || gradient_bits >= 0x7f800000u ||
+            (gradient_bits != 0u && gradient_bits < 0x00800000u)) {
+            result[0u] = 1u;
+            return;
+        }
+        if ((direct_layer & 0x80000000u) == 0u || magnitude == 0u) {
+            if (magnitude >= 0x42800000u) {
+                result[0u] = 3u;
+                return;
+            }
+            // Truncate a nonnegative binary32 in [1, 64) without converting
+            // its raw bits to a numeric float.
+            if (magnitude >= 0x3f800000u) {
+                let exponent: u32 = (magnitude >> 23u) - 127u;
+                let significand: u32 = (magnitude & 0x007fffffu) | 0x00800000u;
+                last_layer = significand >> (23u - exponent);
+            }
+        } else {
+            if (magnitude < 0x00800000u) {
+                result[0u] = 1u;
+                return;
+            }
+            // The shader's lane-dependent bit offset is twice its index
+            // and BFE masks the offset to five bits. Bound all 16 entries.
+            for (u32 i = 0u; i < 16u; ++i) {
+                let shift: u32 = 2u * i;
+                let lo: u32 = (packed0 >> shift) & 3u;
+                let mid: u32 = (packed1 >> shift) & 3u;
+                let hi: u32 = (packed2 >> shift) & 3u;
+                let layer: u32 = lo | (mid << 2u) | (hi << 4u);
+                if (layer > last_layer) { last_layer = layer; }
+            }
+        }
+    }
+
+    let tint: bool = (snapshot[10u] & 0x80000000u) == 0u;
+    result[1u] = snapshot[0u];
+    result[2u] = snapshot[1u];
+    result[3u] = snapshot[4u];
+    result[4u] = snapshot[5u];
+    result[5u] = snapshot[6u];
+    result[6u] = tint ? snapshot[12u] : 0u;
+    result[7u] = tint ? snapshot[11u] : 0u;
+    result[8u] = disabled ? 0u : snapshot[3u];
+    result[9u] = last_layer;
+    result[10u] = !disabled && gradient_bits != 0u ? 1u : 0u;
+    result[11u] = shadow & 1u;
+    for (u32 i = 1u; i <= 8u; ++i) {
+        let active: bool = i <= 5u || (i <= 7u && tint) || (i == 8u && !disabled);
+        let slot: u32 = result[i];
+        if (active && (slot == 0u || slot >= texture_count)) {
+            result[0u] = 2u;
+            return;
+        }
+    }
+    result[0u] = 0u;
+}

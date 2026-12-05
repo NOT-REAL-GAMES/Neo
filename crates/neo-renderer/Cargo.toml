@@ -1,0 +1,15 @@
+[package]
+name = "neo-renderer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "C ABI for the experimental native AMD renderer"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+neo-amd = { path = "../neo-amd" }
+neo-lang.workspace = true
+sha2 = "0.10.9"
+xxhash-rust = { version = "0.8.15", features = ["xxh3"] }

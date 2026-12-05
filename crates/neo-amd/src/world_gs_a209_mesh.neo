@@ -1,0 +1,133 @@
+kernel fn world_gs_a209_select_three(global u32* result, u32 selector, u32 control, u32 check_control) {
+    if ((selector & 0xf8000000u) != 0x78000000u) { return; }
+    if (check_control == 0u) {
+        result[0] = (selector << 2u) & 0x1ffffffcu;
+        return;
+    }
+    let first: u32 = (control & 0x7fffu) << 4u;
+    if ((control >> 15u) == 3u && first + 3u <= 262144u) { result[0] = first; }
+}
+
+// One proof invocation per retired word. On the three-member Fold path a
+// single graphics point divides vertex and primitive lanes among those words.
+kernel fn world_gs_a209_mesh(global u32* entries, global u32* mesh, global u32* packed,
+                            global u32* foliage, global u32* remaps, global u32* current,
+                            global u32* previous, global u32* result, u32 points, u32 mesh_bytes,
+                            u32 packed_bytes, u32 foliage_rows, u32 object_rows, u32 mask_rows,
+                            u32 atlas_width, u32 folded_three) {
+    let point: u32 = thread_id().x;
+    if (point >= points) { return; }
+    let token: u32 = entries[point];
+    let cluster: u32 = token & 0xffffu;
+    let remap: u32 = token >> 16u;
+    let clusters: u32 = mesh[0] & 0x1ffffu;
+    let primitives: u32 = mesh[1];
+    let primitive_base: u32 = 12u + 16u * clusters;
+    if ((points == 1u && token != 0u) || token >= 0x80000000u || cluster >= clusters || remap >= object_rows ||
+        primitive_base > mesh_bytes || primitives > (mesh_bytes - primitive_base) / 4u) {
+        result[point] = 1u;
+        return;
+    }
+    if (folded_three != 0u) {
+        if (clusters != 1u || cluster != 0u || primitives != 11u) {
+            result[point] = 1u;
+            return;
+        }
+        for (u32 other = 0u; other < 3u; ++other) {
+            if (other != point && token == entries[other]) {
+                result[point] = 1u;
+                return;
+            }
+        }
+    }
+    let object_id: u32 = remaps[remap] & 0xffffu;
+    if (object_id >= object_rows || (object_id >> 5u) >= mask_rows) {
+        result[point] = 2u;
+        return;
+    }
+    let matrix: u32 = object_id * 16u;
+    for (u32 i = 0u; i < 12u; ++i) {
+        if ((current[matrix + i] & 0x7f800000u) == 0x7f800000u ||
+            (previous[matrix + i] & 0x7f800000u) == 0x7f800000u) {
+            result[point] = 2u;
+            return;
+        }
+    }
+    let attributes: u32 = current[matrix + 13u];
+    let fragment: u32 = atlas_width & 7u;
+    let rows: u32 = atlas_width >> (8u - fragment);
+    if (rows == 0u) {
+        result[point] = 3u;
+        return;
+    }
+    let row: u32 = (attributes & 0x80000000u) == 0u ? attributes >> 24u : 0u;
+    let row_base: u32 = (256u >> fragment) * (row < rows ? row : rows - 1u);
+
+    let counts: u32 = mesh[3u + cluster * 4u];
+    let offsets: u32 = mesh[4u + cluster * 4u];
+    let triangles: u32 = ((counts >> 7u) & 127u) + 1u;
+    let vertices: u32 = (counts & 127u) + 1u;
+    let first_triangle: u32 = (offsets >> 16u) | ((counts << 1u) & 0x10000u);
+    if (first_triangle + triangles > primitives ||
+        (folded_three != 0u && (vertices != 13u || triangles != 11u))) {
+        result[point] = 4u;
+        return;
+    }
+    for (u32 i = 0u; i < triangles; ++i) {
+        let value: u32 = mesh[primitive_base / 4u + first_triangle + i];
+        if ((value & 127u) >= vertices || ((value >> 7u) & 127u) >= vertices ||
+            ((value >> 14u) & 127u) >= vertices) {
+            result[point] = 4u;
+            return;
+        }
+    }
+    let first_vertex: u32 = (offsets & 0xffffu) | ((counts << 2u) & 0x10000u);
+    let index_base: u32 = primitive_base + primitives * 4u + first_vertex * 2u;
+    if (((index_base + 2u * vertices + 3u) & 0xfffffffcu) > mesh_bytes) {
+        result[point] = 4u;
+        return;
+    }
+
+    let uv_format: u32 = packed[3] & 15u;
+    if ((packed[0] & 15u) != 2u || (packed[1] & 15u) != 6u ||
+        (packed[2] & 15u) != 1u || (uv_format != 2u && uv_format != 8u) || packed[27] > 2u) {
+        result[point] = 5u;
+        return;
+    }
+    for (u32 i = 24u; i < 32u; ++i) {
+        if (i != 27u && (packed[i] & 0x7f800000u) == 0x7f800000u) {
+            result[point] = 5u;
+            return;
+        }
+    }
+    for (u32 i = 0u; i < vertices; ++i) {
+        let address: u32 = index_base + 2u * i;
+        let word: u32 = mesh[address / 4u];
+        let vertex: u32 = ((address & 2u) == 0u ? word : word >> 16u) & 0xffffu;
+        for (u32 slot = 0u; slot < 4u; ++slot) {
+            let stream: u32 = packed[slot];
+            let width: u32 = (slot == 0u || (slot == 3u && uv_format == 2u)) ? 8u : 4u;
+            let stride: u32 = (stream >> 3u) & 60u;
+            let offset: u32 = ((stream >> 7u) & 0xfffffffcu) + vertex * stride;
+            if (stride < width || offset + width > packed_bytes) {
+                result[point] = 6u;
+                return;
+            }
+            if (slot == 1u) {
+                let color: u32 = packed[offset / 4u];
+                let foliage_row: u32 = color & 255u;
+                // Native +0x998 uses rounded UNORM red for the foliage
+                // record, while +0x7c04 uses blue for the 1D atlas texel.
+                if (foliage_row >= foliage_rows || row_base + ((color >> 16u) & 255u) >= atlas_width) {
+                    result[point] = 7u;
+                    return;
+                }
+                if ((foliage[foliage_row * 20u] & 255u) != 0u) {
+                    result[point] = 8u;
+                    return;
+                }
+            }
+        }
+    }
+    result[point] = 0u;
+}

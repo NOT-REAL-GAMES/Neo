@@ -1,0 +1,59 @@
+// GS49E1. Each invocation proves one direct cluster and all of its packed fetches.
+kernel fn world_dither_mesh(global u32* mesh, global u32* streams, global u32* results,
+                            u32 mesh_bytes, u32 points, u32 packed_bytes) {
+    let point: u32 = thread_id().x;
+    if (point >= points) { return; }
+    let clusters: u32 = mesh[0] & 0x1ffffu;
+    if (clusters != points) {
+        results[point] = 1u;
+        return;
+    }
+    let primitives: u32 = mesh[1];
+    let first_primitive: u32 = 12u + clusters * 16u;
+    if (first_primitive > mesh_bytes || primitives > (mesh_bytes - first_primitive) / 4u) {
+        results[point] = 2u;
+        return;
+    }
+    let cluster_word: u32 = 3u + point * 4u;
+    let h0: u32 = mesh[cluster_word];
+    let h1: u32 = mesh[cluster_word + 1u];
+    let triangle_count: u32 = ((h0 >> 7u) & 127u) + 1u;
+    let vertex_count: u32 = (h0 & 127u) + 1u;
+    let triangle: u32 = (h1 >> 16u) | ((h0 << 1u) & 0x10000u);
+    if (triangle + triangle_count > primitives) {
+        results[point] = 3u;
+        return;
+    }
+    let triangle_word: u32 = first_primitive / 4u + triangle;
+    for (u32 i = 0u; i < triangle_count; ++i) {
+        let encoded: u32 = mesh[triangle_word + i];
+        if ((encoded & 127u) >= vertex_count || ((encoded >> 7u) & 127u) >= vertex_count ||
+            ((encoded >> 14u) & 127u) >= vertex_count) {
+            results[point] = 4u;
+            return;
+        }
+    }
+    let vertex_index: u32 = (h1 & 0xffffu) | ((h0 << 2u) & 0x10000u);
+    let first_index: u32 = first_primitive + primitives * 4u + vertex_index * 2u;
+    let last_index: u32 = first_index + vertex_count * 2u;
+    // The shader reads a containing DWORD for each U16. The host bound keeps
+    // every checked address below the high-bit mask of the original shader.
+    if (last_index > (mesh_bytes & 0xfffffffcu)) {
+        results[point] = 5u;
+        return;
+    }
+    for (u32 i = 0u; i < vertex_count; ++i) {
+        let address: u32 = first_index + i * 2u;
+        let pair: u32 = mesh[address >> 2u];
+        let vertex: u32 = ((address & 2u) == 0u ? pair : pair >> 16u) & 0xffffu;
+        for (u32 stream = 0u; stream < 5u; ++stream) {
+            let slot: u32 = stream * 3u;
+            let end: u32 = streams[slot] + streams[slot + 1u] * vertex + streams[slot + 2u];
+            if (end > packed_bytes) {
+                results[point] = 6u + stream;
+                return;
+            }
+        }
+    }
+    results[point] = 0u;
+}

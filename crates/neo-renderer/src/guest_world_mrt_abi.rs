@@ -1,3 +1,6 @@
+#[path = "guest_world_mrt_indexed_abi.rs"]
+mod indexed;
+
 use crate::guest_alpha8_abi::host_overlap;
 use crate::guest_buffer_ops_abi::NeoGuestBufferRange;
 use crate::guest_cull_abi::NeoGuestCullRead;
@@ -373,6 +376,10 @@ unsafe fn execute_batch<const N: usize, const D: usize>(
             if gs53ef && (N != 5 || D != 1 || ace_source.is_some()) {
                 return Err(invalid("GS53EF requires a single five-target graphics cull draw"));
             }
+            let gs907e = guest_world_mrt::is_gs907e_shader_pair_size(draw.gs_dwords, draw.ps_dwords);
+            if gs907e && (N != 3 || D != 1 || ace_source.is_none()) {
+                return Err(invalid("GS907E requires a single three-target ACE draw"));
+            }
             let valid_shader_sizes = ((1..=4096).contains(&draw.gs_dwords)
                 && (1..=4096).contains(&draw.ps_dwords))
                 || (N == 5 && D == 1
@@ -471,8 +478,17 @@ unsafe fn execute_batch<const N: usize, const D: usize>(
                 return Err(invalid("GS74DF requires a single five-target folded ACE draw"));
             }
             let folded_74df = gs74df && request.gs_user_data[10] & 0xf800_0000 == 0x5800_0000;
-            let folded_93f3 = gs.len() == 964 && ps.len() == 1096
-                && request.gs_user_data[10] & 0xf800_0000 == 0x3800_0000;
+            let fold3_74df = folded_74df && request.list.bytes == 12;
+            let gs93f3 = gs.len() == 964 && ps.len() == 1096;
+            let gs_selector_mode = request.gs_user_data[10] & 0xf800_0000;
+            let folded_93f3 = gs93f3 && gs_selector_mode == 0x3800_0000;
+            let fold8_93f3 = gs93f3 && gs_selector_mode == 0x5800_0000;
+            if fold8_93f3
+                && (N != 5 || D != 1 || ace_source.is_some()
+                    || request.arguments != [2, 1, 0, 0] || request.list.bytes != 32)
+            {
+                return Err(invalid("GS93F3 needs two points and eight released folded entries"));
+            }
             let request = guest_world_mrt::Request {
                 arguments: request.arguments,
                 published_list,
@@ -498,6 +514,9 @@ unsafe fn execute_batch<const N: usize, const D: usize>(
             let mut gs53ef_selection = neo_amd::world_gs53ef_mesh::Selection::new(gpu);
             let plan =
                 if let Some((arena, retired_remaps)) = &ace_source {
+                    let mut check_gs907e = |input: guest_world_mrt::AceGroupedMeshInput<'_>| {
+                        c94d_grouped::check_mesh_907e(gpu, input)
+                    };
                     unsafe {
                         guest_world_mrt::prepare_ace_grouped(
                             request,
@@ -508,6 +527,7 @@ unsafe fn execute_batch<const N: usize, const D: usize>(
                             capture,
                             guest_world_mrt::AceGroupedChecks {
                                 check_mesh: &mut |input| c94d_grouped::check_mesh(gpu, input),
+                                check_mesh_907e: if gs907e { Some(&mut check_gs907e) } else { None },
                                 select_row: &mut |role, word, count| {
                                     c94d_grouped::select_row(gpu, role, word, count)
                                 },
@@ -525,6 +545,20 @@ unsafe fn execute_batch<const N: usize, const D: usize>(
                     ps,
                     capture,
                     guest_world_mrt::NativeResourceChecks {
+                        check_gs5aaf: &mut neo_amd::world_gs_5aaf_mesh::Selection::new(gpu),
+                        check_5dee_mesh: &mut |list, mesh, packed| {
+                            world_ordered_mesh::check_5dee(gpu, list, mesh, packed)
+                        },
+                        select_e959_textures: &mut |material, layers, count| {
+                            world_material_slots::select_e959_textures(gpu, material, layers, count)
+                        },
+                        check_eaf9_mesh: &mut |list, mesh, packed, width, atlas| {
+                            world_ordered_mesh::check_eaf9(gpu, list, mesh, packed, width, atlas)
+                        },
+                        check_e075_mesh: &mut |list, mesh, packed, width, atlas, _secondary| {
+                            world_ordered_mesh::check_e075(gpu, list, mesh, packed, width, atlas)
+                        },
+                        select_1e5e: &mut neo_amd::world_1e5e::Selection::new(gpu),
                         check_gsa209: &mut neo_amd::world_gs_a209_mesh::Selection::new(gpu),
                         check_gs53ef: if gs53ef {
                             Some(&mut gs53ef_selection)
@@ -547,6 +581,8 @@ unsafe fn execute_batch<const N: usize, const D: usize>(
                         select_f7ca_indexed_group: &mut |selector, control| {
                             let select = if folded_74df {
                                 neo_amd::world_f7ca_mesh::select_74df_folded_group
+                            } else if fold8_93f3 {
+                                neo_amd::world_f7ca_mesh::select_93f3_folded8_group
                             } else if folded_93f3 {
                                 neo_amd::world_f7ca_mesh::select_folded_group
                             } else {
@@ -560,8 +596,12 @@ unsafe fn execute_batch<const N: usize, const D: usize>(
                             )
                         },
                         check_f7ca_indexed_mesh: &mut |mesh, packed, width, attribute, token| {
-                            let check = if folded_74df {
+                            let check = if fold3_74df {
+                                neo_amd::world_f7ca_mesh::check_74df_fold3_indexed
+                            } else if folded_74df {
                                 neo_amd::world_f7ca_mesh::check_74df_folded_indexed
+                            } else if fold8_93f3 {
+                                neo_amd::world_f7ca_mesh::check_93f3_fold8_indexed
                             } else if folded_93f3 {
                                 neo_amd::world_f7ca_mesh::check_folded_indexed
                             } else {

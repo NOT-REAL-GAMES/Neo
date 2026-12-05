@@ -1,0 +1,179 @@
+// One proof workgroup for each original object. The narrow DD03 profile has
+// one cluster of 64 vertices and 32 triangles, so each retail subgroup maps
+// its first and second objects to separate 64-vertex ranges.
+kernel fn c94d_grouped_mesh(global u32* mesh, global u32* packed,
+                         global u32* remap, global u32* instances,
+                         global u32* result, u32 tag, u32 points, u32 packed_bytes,
+                         u32 remap_records, u32 remap_snapshot_records, u32 instance_records) {
+    let lane: u32 = thread_id().x;
+    let item: u32 = block_id().x;
+    let active: u32 = tag >> 15u;
+    if (lane >= 64u || item >= active) { return; }
+    let output: u32 = (item * 64u + lane) * 3u;
+    if ((tag & 0x7fffu) != 0x7fffu || ((active + 1u) >> 1u) != points ||
+        mesh[0] != 0x80000001u || mesh[1] != 32u || mesh[2] != 64u ||
+        mesh[3] != 0x3a390fbfu || mesh[4] != 0u || packed[0] != 0x3063u) {
+        result[output] = 1u;
+        return;
+    }
+    if (lane < 32u) {
+        let primitive: u32 = mesh[7u + lane];
+        if ((primitive & 127u) >= 64u || ((primitive >> 7u) & 127u) >= 64u ||
+            ((primitive >> 14u) & 127u) >= 64u) {
+            result[output] = 2u;
+            return;
+        }
+    }
+
+    // The primitive table ends at byte 156. The retail DWORD load supplies
+    // either halfword for the full token, independently of the triangle lane.
+    let pair: u32 = mesh[39u + (lane >> 1u)];
+    let token: u32 = (pair >> ((lane & 1u) * 16u)) & 0xffffu;
+    let stream: u32 = packed[0];
+    let stride: u32 = (stream >> 3u) & 60u;
+    let fetch: u32 = ((stream >> 7u) & 0xfffffffcu) + stride * token + 4u;
+    if (fetch + 8u > packed_bytes) {
+        result[output] = 3u;
+        return;
+    }
+
+    // With one cluster, the retail quotient is the original object index.
+    // Each object has a 16-entry base. A valid retail load needs a retired
+    // snapshot even when the original V# extends beyond it.
+    let base: u32 = item * 16u;
+    let candidate: u32 = base + (token >> 2u);
+    if (base >= remap_snapshot_records || instance_records == 0u ||
+        (candidate < remap_records && candidate >= remap_snapshot_records)) {
+        result[output] = 4u;
+        return;
+    }
+    // The retail shader falls back to the item's valid base row when its
+    // original V# count excludes the candidate or the candidate is a sentinel.
+    u32 row = 0x00cdffffu;
+    if (candidate < remap_records) { row = remap[candidate]; }
+    if (row == 0x00cdffffu) { row = remap[base]; }
+    let instance: u32 = row & 0xffffu;
+    if (instance >= instance_records) {
+        result[output] = 4u;
+        return;
+    }
+    let selected: u32 = instances[4u * instance + 3u];
+    // The selector is an eight-bit value. Two conditional reductions give its
+    // exact remainder modulo 72 without using a reciprocal.
+    let normal: u32 = (selected >> 8u) & 255u;
+    let reduced: u32 = normal >= 144u ? normal - 144u : normal;
+    result[output + 1u] = selected >> 16u;
+    result[output + 2u] = reduced >= 72u ? reduced - 72u : reduced;
+    result[output] = 0u;
+}
+
+// GS907E selector 0x38000000 uses one proof group per item. Sentinel and
+// out-of-range candidates still read the item's base object and normal before
+// the shader masks EXEC. Only valid candidates set PARAM8.
+kernel fn c94d_907e_mesh(global u32* mesh, global u32* packed,
+                       global u32* remap, global u32* instances,
+                       global u32* result, u32 tag, u32 points, u32 packed_bytes,
+                       u32 remap_records, u32 remap_snapshot_records, u32 instance_records) {
+    let lane: u32 = thread_id().x;
+    let item: u32 = block_id().x;
+    let items: u32 = tag >> 15u;
+    if (lane >= 64u || item >= items) { return; }
+    let output: u32 = (item * 64u + lane) * 4u;
+    let reached: u32 = items * 16u;
+    let prefix: u32 = remap_records < reached ? remap_records : reached;
+    if ((tag & 0x7fffu) != 0x7fffu || items > 511u ||
+        ((items + 1u) >> 1u) != points || packed_bytes != 0x360u ||
+        remap_records > 0x2000u || remap_records <= reached - 16u ||
+        remap_snapshot_records != prefix ||
+        instance_records != remap_records || mesh[0] != 0x80000001u || mesh[1] != 32u ||
+        mesh[2] != 64u || mesh[3] != 0x3a390fbfu || mesh[4] != 0u ||
+        packed[0] != 0x3063u) {
+        result[output] = 1u;
+        return;
+    }
+    if (lane < 32u) {
+        let primitive: u32 = mesh[7u + lane];
+        if ((primitive & 127u) >= 64u || ((primitive >> 7u) & 127u) >= 64u ||
+            ((primitive >> 14u) & 127u) >= 64u) {
+            result[output] = 2u;
+            return;
+        }
+    }
+
+    let pair: u32 = mesh[39u + (lane >> 1u)];
+    let token: u32 = (pair >> ((lane & 1u) * 16u)) & 0xffffu;
+    let base: u32 = item * 16u;
+    let candidate: u32 = base + (token >> 2u);
+    if (token >= 64u || base >= remap_snapshot_records ||
+        (candidate < remap_records && candidate >= remap_snapshot_records)) {
+        result[output] = 4u;
+        return;
+    }
+    u32 entry = 0x00cdffffu;
+    if (candidate < remap_records) { entry = remap[candidate]; }
+    let active: bool = entry != 0x00cdffffu;
+    let row: u32 = active ? entry : remap[base];
+    let instance: u32 = row & 0xffffu;
+    if (instance >= instance_records) {
+        result[output] = 4u;
+        return;
+    }
+    if (active) {
+        let stream: u32 = packed[0];
+        let stride: u32 = (stream >> 3u) & 60u;
+        let fetch: u32 = ((stream >> 7u) & 0xfffffffcu) + stride * token + 4u;
+        if (fetch + 8u > packed_bytes) {
+            result[output] = 3u;
+            return;
+        }
+    }
+
+    let selected: u32 = instances[4u * instance + 3u];
+    let normal: u32 = (selected >> 8u) & 255u;
+    let reduced: u32 = normal >= 144u ? normal - 144u : normal;
+    result[output + 1u] = selected >> 16u;
+    result[output + 2u] = reduced >= 72u ? reduced - 72u : reduced;
+    result[output + 3u] = active ? 1u : 0u;
+    result[output] = 0u;
+}
+
+// Decode the raw values for the ordered tag and reachable scene records. The
+// caller stages the indicated original bounded row after the device completes.
+kernel fn c94d_grouped_row(global u32* result, u32 role, u32 word, u32 count) {
+    if (thread_id().x != 0u || role > 3u || count == 0u) { return; }
+    if (role == 0u) {
+        if ((word & 0xf8000000u) != 0x38000000u || count < 4u) { return; }
+        let offset: u32 = (word << 2u) & 0x1ffffffcu;
+        if (offset > count - 4u) { return; }
+        result[1] = offset;
+    } else {
+        let row: u32 = role == 1u ? word & 0xfffffu : role == 2u ? word : word >> 16u;
+        if (row >= count) { return; }
+        result[1] = row;
+    }
+    result[0] = 0u;
+}
+
+// C94D PS +0x38/+0x70/+0x370/+0x3b4. IDs come from the completed GS proof,
+// including ID zero while default PARAM8 can reach rasterization. The caller stages
+// a checked DWORD-stride V# and bounds every returned T# slot before taking its snapshot.
+kernel fn c94d_texture_slots(global u32* object_ids, global u32* material,
+                             global u32* result, u32 object_count,
+                             u32 material_records, u32 texture_records) {
+    let lane: u32 = block_id().x * block_dim().x + thread_id().x;
+    if (lane >= object_count || object_count > 129u ||
+        material_records < 3u || material_records > 327680u ||
+        texture_records == 0u || texture_records > 131072u) { return; }
+    let object: u32 = object_ids[lane];
+    if (object > 65535u) { return; }
+    let base: u32 = object * 5u;
+    if (base > material_records - 3u) { return; }
+    let slot0: u32 = material[base];
+    let slot1: u32 = material[base + 1u];
+    let slot2: u32 = material[base + 2u];
+    if (slot0 >= texture_records || slot1 >= texture_records || slot2 >= texture_records) { return; }
+    result[lane * 4u + 1u] = slot0;
+    result[lane * 4u + 2u] = slot1;
+    result[lane * 4u + 3u] = slot2;
+    result[lane * 4u] = 0u;
+}

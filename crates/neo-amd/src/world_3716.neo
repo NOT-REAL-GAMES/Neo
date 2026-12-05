@@ -1,0 +1,124 @@
+// Return a byte offset into one of the original shader's typed buffers.
+kernel fn world_3716_lookup(global u32* result, u32 role, u32 a, u32 b, u32 bound) {
+    u32 offset = 0u;
+    u32 bytes = 0u;
+    if (role == 0u) {
+        if ((a & 3u) != 0u) { return; }
+        offset = a;
+        bytes = 0xf00u;
+    } else if (role == 1u) {
+        if (a >= bound / 48u) { return; }
+        offset = a * 48u;
+        bytes = 48u;
+    } else if (role == 2u) {
+        if (b >= 64u) { return; }
+        offset = ((a & 0xffffu) << 8u) + b * 4u;
+        bytes = 4u;
+    } else if (role == 3u) {
+        offset = (a >> 16u) * 0x1a0u;
+        bytes = 0x1a0u;
+    } else if (role == 4u) {
+        if ((a & 3u) != 0u || a > 0xfffffff7u) { return; }
+        offset = a + 8u;
+        bytes = 4u;
+    } else {
+        return;
+    }
+    if (bytes > bound || offset > bound - bytes) { return; }
+    result[1] = offset;
+    result[0] = 0u;
+}
+
+kernel fn world_3716_textures(global u32* snapshot, global u32* result,
+                              u32 control, u32 material, u32 texture_count,
+                              u32 allow_112b_array) {
+    let flag: u32 = 1u << ((control + 1u) & 31u);
+    // With this bit clear, the PS consumes the matching GS's flat column.
+    // A zero child count or signed negative child key skips its array arm.
+    let child: u32 = 0xf00u / 4u;
+    let child_count: u32 = (snapshot[child + 2u] >> 8u) & 255u;
+    let child_key: u32 = snapshot[child + 8u];
+    let array_active: bool = child_count != 0u && child_key < 0x80000000u;
+    if ((snapshot[0xe10u / 4u] & flag) != 0u ||
+        (array_active && (allow_112b_array != 1u || child_count != 64u || child_key != 0u))) {
+        result[0] = 1u;
+        return;
+    }
+    // The 2D material paths can read columns 0..7. The checked profile
+    // reaches the same full original sampler record at slot zero in all of
+    // those columns. Any other sampler needs its own normalization proof.
+    for (u32 column = 0u; column < 8u; ++column) {
+        for (u32 field = 0u; field < 4u; ++field) {
+            if (snapshot[0x890u / 4u + 4u * column + field] != 0u) {
+                result[0] = 2u;
+                return;
+            }
+        }
+    }
+    if (snapshot[1] >= texture_count || snapshot[2] >= texture_count ||
+        snapshot[3] >= texture_count || material >= texture_count) {
+        result[0] = 3u;
+        return;
+    }
+    result[1] = snapshot[1];
+    result[2] = snapshot[2];
+    result[3] = snapshot[3];
+    result[4] = material;
+    result[5] = 0u;
+    for (u32 column = 0u; column < 8u; ++column) {
+        for (u32 field = 0u; field < 3u; ++field) {
+            let slot: u32 = snapshot[0x790u / 4u + 4u * column + field];
+            if (slot >= texture_count) {
+                result[0] = 3u;
+                return;
+            }
+            result[6u + 7u * column + field] = slot;
+        }
+        for (u32 field = 0u; field < 4u; ++field) {
+            let slot: u32 = snapshot[0x810u / 4u + 4u * column + field];
+            if (slot >= texture_count) {
+                result[0] = 3u;
+                return;
+            }
+            result[9u + 7u * column + field] = slot;
+        }
+    }
+    result[62] = array_active ? 1u : 0u;
+    if (array_active) {
+        for (u32 field = 0u; field < 3u; ++field) {
+            let slot: u32 = snapshot[child + 9u + field];
+            if (slot >= texture_count) {
+                result[0] = 3u;
+                return;
+            }
+            result[63u + field] = slot;
+        }
+    }
+    result[0] = 0u;
+}
+
+kernel fn world_fe36_textures(global u32* snapshot, global u32* result, u32 texture_count) {
+    let child: u32 = 36u / 4u;
+    let layer: u32 = (36u + 48u) / 4u;
+    if (snapshot[child + 8u] != 0u || ((snapshot[child + 2u] >> 8u) & 255u) != 0u ||
+        (snapshot[layer + 0x78u / 4u] & 1u) == 0u) {
+        result[0] = 1u;
+        return;
+    }
+    for (u32 i = 0u; i < 8u; ++i) {
+        result[i + 1u] = snapshot[i];
+    }
+    result[9] = snapshot[layer + 0x0cu / 4u];
+    result[10] = snapshot[layer + 0x1cu / 4u];
+    result[11] = snapshot[layer + 0x20u / 4u];
+    result[12] = snapshot[layer + 0x60u / 4u];
+    result[13] = snapshot[layer + 0x7cu / 4u];
+    for (u32 i = 1u; i <= 13u; ++i) {
+        let slot: u32 = result[i];
+        if (slot == 0u || slot >= texture_count) {
+            result[0] = 2u;
+            return;
+        }
+    }
+    result[0] = 0u;
+}

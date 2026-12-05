@@ -1,0 +1,166 @@
+// Ordered NGG geometry. One thread checks each retired list entry.
+// The ordered snapshot contains exactly points DWORDs at its verified retired-list VA.
+kernel fn world_ordered_mesh(global u32* mesh, global u32* packed, global u32* ordered,
+                             global u32* result, u32 mesh_bytes, u32 packed_bytes,
+                             u32 points, u32 texture_width, u32 atlas_selector,
+                             u32 transform_count, u32 decal_uv_streams, u32 secondary_image,
+                             u32 dual_atlas, u32 eaf9, u32 gs5dee, u32 gse075) {
+    let point: u32 = thread_id().x;
+    if (point >= points) { return; }
+
+    let cluster_count: u32 = mesh[0] & 0x1ffffu;
+    let entry: u32 = ordered[point];
+    let cluster: u32 = entry & 0xffffu;
+    if (cluster >= cluster_count) {
+        result[point] = 1u;
+        return;
+    }
+    if (transform_count != 0u) {
+        let row: u32 = entry >> 16u;
+        if (row >= transform_count) {
+            result[point] = 14u;
+            return;
+        }
+        result[points + point] = row;
+    }
+    let primitive_capacity: u32 = mesh[1];
+    let primitive_base: u32 = 12u + cluster_count * 16u;
+    // The complete declared mesh is bounded by the host's capture budget.
+    if (primitive_base > mesh_bytes || primitive_capacity > (mesh_bytes - primitive_base) / 4u) {
+        result[point] = 2u;
+        return;
+    }
+    let cluster_word: u32 = 3u + cluster * 4u;
+    let counts: u32 = mesh[cluster_word];
+    let offsets: u32 = mesh[cluster_word + 1u];
+    let triangles: u32 = ((counts >> 7u) & 127u) + 1u;
+    let vertices: u32 = (counts & 127u) + 1u;
+    let first_triangle: u32 = (offsets >> 16u) | ((counts << 1u) & 0x10000u);
+    if (first_triangle + triangles > primitive_capacity) {
+        result[point] = 3u;
+        return;
+    }
+    for (u32 triangle = 0u; triangle < triangles; ++triangle) {
+        let encoded: u32 = mesh[primitive_base / 4u + first_triangle + triangle];
+        if ((encoded & 127u) >= vertices || ((encoded >> 7u) & 127u) >= vertices ||
+            ((encoded >> 14u) & 127u) >= vertices) {
+            result[point] = 4u;
+            return;
+        }
+    }
+    let first_vertex: u32 = (offsets & 0xffffu) | ((counts << 2u) & 0x10000u);
+    let index_base: u32 = primitive_base + primitive_capacity * 4u + first_vertex * 2u;
+    if (index_base + vertices * 2u > (mesh_bytes & 0xfffffffcu)) {
+        result[point] = 5u;
+        return;
+    }
+
+    if ((gs5dee == 0u && (packed[1] & 15u) != 6u) || packed[27] > 2u) {
+        result[point] = 6u;
+        return;
+    }
+    if (gse075 != 0u && ((packed[0] & 15u) != 2u || (packed[2] & 15u) != 1u ||
+                       (packed[3] & 15u) != 8u || (packed[4] & 15u) != 8u ||
+                       (packed[12] & 15u) != 6u)) {
+        result[point] = 6u;
+        return;
+    }
+    // GS6BF1 fetches RG8_UNORM from slot 12. A zero word makes the
+    // offset zero for every vertex, whose two bytes lie in the packed header.
+    if (secondary_image != 0u && packed[12] != 0u) {
+        result[point] = 16u;
+        return;
+    }
+    for (u32 i = 24u; i < 31u; ++i) {
+        if (i != 27u && (packed[i] & 0x7f800000u) == 0x7f800000u) {
+            result[point] = 6u;
+            return;
+        }
+    }
+    // GS E075's mode-8 UVs use raw dwordx2, even when their byte stride is 4.
+    let uv_width: u32 = gse075 != 0u || (packed[3] & 15u) == 2u ? 8u : 4u;
+    u32 secondary_uv_width = 0u;
+    u32 third_uv_width = 0u;
+    if (decal_uv_streams != 0u || dual_atlas != 0u || gse075 != 0u) {
+        if (decal_uv_streams != 0u && (packed[12] & 15u) != 6u) {
+            result[point] = 6u;
+            return;
+        }
+        secondary_uv_width = gse075 != 0u || (packed[4] & 15u) == 2u ? 8u : 4u;
+    }
+    if (dual_atlas != 0u || decal_uv_streams == 2u) {
+        third_uv_width = (packed[14] & 15u) == 2u ? 8u : 4u;
+    }
+    if ((uv_width == 4u || secondary_uv_width == 4u || third_uv_width == 4u) &&
+        (packed[31] & 0x7f800000u) == 0x7f800000u) {
+        result[point] = 6u;
+        return;
+    }
+
+    let magnitude: u32 = atlas_selector & 0x7fffffffu;
+    let fragment: u32 = texture_width & 7u;
+    let atlas_rows: u32 = gs5dee != 0u ? 1u : texture_width >> (8u - fragment);
+    if (gs5dee == 0u && ((magnitude != 0u && magnitude != atlas_selector) ||
+        magnitude >= 0x47800000u || atlas_rows == 0u)) {
+        result[point] = 7u;
+        return;
+    }
+    let exponent: u32 = magnitude >> 23u;
+    let row: u32 = exponent < 127u ? 0u : ((magnitude & 0x7fffffu) | 0x800000u) >> (150u - exponent);
+    let row_base: u32 = (256u >> fragment) * (row < atlas_rows ? row : atlas_rows - 1u);
+
+    let next_row: u32 = row + 1u;
+    let next_base: u32 = (256u >> fragment) * (next_row < atlas_rows ? next_row : atlas_rows - 1u);
+    let stream_count: u32 = gs5dee != 0u ? 3u : dual_atlas != 0u ? 8u :
+                            gse075 != 0u ? 6u : decal_uv_streams != 0u ? 5u + decal_uv_streams : eaf9 != 0u ? 5u : 4u;
+    for (u32 index = 0u; index < vertices; ++index) {
+        let address: u32 = index_base + index * 2u;
+        let pair: u32 = mesh[address >> 2u];
+        let vertex: u32 = ((address & 2u) == 0u ? pair : pair >> 16u) & 0xffffu;
+        for (u32 stream_index = 0u; stream_index < stream_count; ++stream_index) {
+            // GS5DEE fetches packed streams 0, 2, and 3.
+            let slot: u32 = gs5dee != 0u && stream_index != 0u ? stream_index + 1u :
+                           eaf9 != 0u && stream_index == 4u ? 5u :
+                           stream_index == 5u ? 12u :
+                           stream_index == 6u ? 14u :
+                           stream_index == 7u ? 11u : stream_index;
+            let stream: u32 = packed[slot];
+            let width: u32 = slot == 0u ? 8u :
+                             slot == 3u ? uv_width :
+                             slot == 4u ? secondary_uv_width :
+                             slot == 14u ? third_uv_width : 4u;
+            let stride: u32 = (stream >> 3u) & 60u;
+            let offset: u32 = ((stream >> 7u) & 0xfffffffcu) + vertex * stride;
+            // GS5789 and GS5DEE allow attributes at a fixed packed address.
+            if ((stride == 0u && dual_atlas == 0u && gs5dee == 0u) || offset + width > packed_bytes) {
+                result[point] = slot == 5u ? 20u : slot == 14u ? 17u :
+                                slot == 11u ? 18u : 8u + (gs5dee != 0u ? slot : stream_index);
+                return;
+            }
+            if ((slot == 4u || slot == 14u || ((eaf9 != 0u || gs5dee != 0u || gse075 != 0u) && slot == 3u)) && width == 8u) {
+                if ((packed[offset / 4u] & 0x7f800000u) == 0x7f800000u ||
+                    (packed[offset / 4u + 1u] & 0x7f800000u) == 0x7f800000u) {
+                    result[point] = 15u;
+                    return;
+                }
+            }
+            if (slot == 12u && dual_atlas != 0u) {
+                let alpha: u32 = packed[offset / 4u] >> 24u;
+                // The captured 37-texel sRGB view uses a samplerless load.
+                // Radeon returns zero RGB beyond this descriptor's width.
+                if (next_base + alpha >= texture_width && texture_width != 37u) {
+                    result[point] = 19u;
+                    return;
+                }
+            }
+            if (slot == 1u) {
+                let blue: u32 = (packed[offset / 4u] >> 16u) & 255u;
+                if (row_base + blue >= texture_width) {
+                    result[point] = 7u;
+                    return;
+                }
+            }
+        }
+    }
+    result[point] = 0u;
+}

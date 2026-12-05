@@ -1,0 +1,142 @@
+// Select the original group tag, then decode its verified inline objects.
+kernel fn world_gs9302_group_selector(global u32* result, u32 selector, u32 tag, u32 check_tag) {
+    let group_shift: u32 = selector >> 29u;
+    if ((selector & 0x18000000u) != 0x18000000u || group_shift == 0u || group_shift > 4u) {
+        return;
+    }
+    if (check_tag != 0u) {
+        let total: u32 = tag >> 15u;
+        let capacity: u32 = 1u << group_shift;
+        let active: u32 = total < capacity ? total : capacity;
+        let measured_three: bool = group_shift == 2u && tag == 0x0001ffffu;
+        if (active < 1u || (active > 2u && !measured_three) ||
+            (tag & 0x7fffu) != 0x7fffu) { return; }
+        result[0] = active;
+        return;
+    }
+    result[0] = (selector << 2u) & 0x1ffffffcu;
+}
+
+// The direct path selects cluster and object by remainder and quotient.
+// An inline group repeats cluster zero, with one proof lane per reached object.
+kernel fn world_gs9302_mesh(global u32* mesh, global u32* packed, global u32* objects,
+                            global u32* result, global u32* seen_joints,
+                            u32 points, u32 object_count,
+                            u32 mesh_bytes, u32 packed_bytes, u32 atlas_width, u32 current_default,
+                            u32 previous_default, u32 palette_count, u32 grouped) {
+    let point: u32 = thread_id().x;
+    if (point >= points || points > (grouped != 0u ? 3u : 2u)) { return; }
+    // Status and count, then two pose rows per distinct UINT8 joint.
+    let output: u32 = point * 514u;
+    let clusters: u32 = mesh[0] & 0x1ffffu;
+    let primitive_base: u32 = 12u + clusters * 16u;
+    let primitives: u32 = mesh[1];
+    let topology: bool = clusters == 1u ? object_count == points :
+        points == 2u && clusters >= 2u && object_count == 1u;
+    if (!topology || (grouped != 0u && clusters != 1u) || primitive_base > mesh_bytes ||
+        primitives > (mesh_bytes - primitive_base) / 4u) {
+        result[output] = 1u;
+        return;
+    }
+    let cluster: u32 = clusters == 1u ? 0u : point;
+    let object_word: u32 = clusters == 1u ? 3u * point : 0u;
+    let counts: u32 = mesh[3u + 4u * cluster];
+    let offsets: u32 = mesh[4u + 4u * cluster];
+    let attributes: u32 = objects[object_word];
+    let current_base: u32 = objects[object_word + 1u];
+    let previous_base: u32 = objects[object_word + 2u];
+    // The original GS exports across a 128-lane subgroup. Both counts are seven bits plus one.
+    let triangles: u32 = ((counts >> 7u) & 127u) + 1u;
+    let vertices: u32 = (counts & 127u) + 1u;
+    let first_triangle: u32 = (offsets >> 16u) | ((counts << 1u) & 0x10000u);
+    if (first_triangle + triangles > primitives ||
+        (points == 3u && (vertices != 26u || triangles != 16u)) ||
+        (grouped != 0u && (points * triangles > 128u || points * vertices > 128u))) {
+        result[output] = 2u;
+        return;
+    }
+    for (u32 i = 0u; i < triangles; ++i) {
+        let triangle: u32 = mesh[primitive_base / 4u + first_triangle + i];
+        if ((triangle & 127u) >= vertices || ((triangle >> 7u) & 127u) >= vertices ||
+            ((triangle >> 14u) & 127u) >= vertices) {
+            result[output] = 2u;
+            return;
+        }
+    }
+    let first_vertex: u32 = (offsets & 0xffffu) | ((counts << 2u) & 0x10000u);
+    let index_base: u32 = primitive_base + primitives * 4u + first_vertex * 2u;
+    if (((index_base + vertices * 2u + 3u) & 0xfffffffcu) > mesh_bytes) {
+        result[output] = 3u;
+        return;
+    }
+    if ((packed[0] & 15u) != 2u || (packed[1] & 15u) != 6u ||
+        (packed[2] & 15u) != 1u || (packed[3] & 15u) != 8u ||
+        (packed[6] & 15u) != 6u || (packed[8] & 15u) != 5u || packed[27] > 2u) {
+        result[output] = 4u;
+        return;
+    }
+    for (u32 i = 24u; i < 32u; ++i) {
+        if (i != 27u && (packed[i] & 0x7f800000u) == 0x7f800000u) {
+            result[output] = 4u;
+            return;
+        }
+    }
+    let fragment: u32 = atlas_width & 7u;
+    let rows: u32 = atlas_width >> (8u - fragment);
+    if (rows == 0u) {
+        result[output] = 6u;
+        return;
+    }
+    let row: u32 = (attributes & 0x80000000u) == 0u ? attributes >> 24u : 0u;
+    let row_base: u32 = (256u >> fragment) * (row < rows ? row : rows - 1u);
+    let current: u32 = current_base == 0xffffffffu ? current_default : current_base;
+    let previous: u32 = previous_base == 0xffffffffu ? previous_default : previous_base;
+    u32 row_count = 0u;
+    for (u32 i = 0u; i < vertices; ++i) {
+        let address: u32 = index_base + i * 2u;
+        let pair: u32 = mesh[address >> 2u];
+        let vertex: u32 = ((address & 2u) == 0u ? pair : pair >> 16u) & 0xffffu;
+        u32 weights = 0u;
+        u32 joints = 0u;
+        for (u32 slot = 0u; slot < 9u; ++slot) {
+            if (slot <= 3u || slot == 6u || slot == 8u) {
+                let stream: u32 = packed[slot];
+                let width: u32 = slot == 0u ? 8u : 4u;
+                let stride: u32 = (stream >> 3u) & 60u;
+                let offset: u32 = ((stream >> 7u) & 0xfffffffcu) + vertex * stride;
+                if (stride < width || offset + width > packed_bytes) {
+                    result[output] = 5u;
+                    return;
+                }
+                if (slot == 1u && row_base + ((packed[offset / 4u] >> 16u) & 255u) >= atlas_width) {
+                    result[output] = 6u;
+                    return;
+                }
+                if (slot == 6u) { weights = packed[offset / 4u]; }
+                if (slot == 8u) { joints = packed[offset / 4u]; }
+            }
+        }
+        // Both retail pose passes fetch joint 0 even when its weight is zero.
+        // The remaining fetches are guarded by a cumulative nonzero weight prefix.
+        for (u32 influence = 0u; influence < 4u && (influence == 0u || (weights & 255u) != 0u);
+             ++influence) {
+            let joint: u32 = joints & 255u;
+            let mask: u32 = 1u << (joint & 31u);
+            let was_seen: u32 = atomicOr(&seen_joints[8u * point + (joint >> 5u)], mask);
+            if ((was_seen & mask) == 0u) {
+                if (current >= palette_count || joint >= palette_count - current ||
+                    previous >= palette_count || joint >= palette_count - previous) {
+                    result[output] = 8u;
+                    return;
+                }
+                result[output + 2u + row_count] = current + joint;
+                result[output + 3u + row_count] = previous + joint;
+                row_count = row_count + 2u;
+            }
+            weights = weights >> 8u;
+            joints = joints >> 8u;
+        }
+    }
+    result[output + 1u] = row_count;
+    result[output] = 0u;
+}

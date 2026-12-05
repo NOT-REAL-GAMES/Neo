@@ -38,7 +38,18 @@ kernel fn world_93f3_folded_selector(global u32* result, u32 selector, u32 contr
     if ((control >> 15u) == 1u && first < 262144u) { result[0] = first; }
 }
 
-// The shift-two GS74DF still consumes one member when Fold publishes a count of one.
+// GS93F3 shift two visits four packed members per NGG point.
+kernel fn world_93f3_folded8_selector(global u32* result, u32 selector, u32 control, u32 check_control) {
+    if ((selector & 0xf8000000u) != 0x58000000u) { return; }
+    if (check_control == 0u) {
+        result[0] = (selector << 2u) & 0x1ffffffcu;
+        return;
+    }
+    let first: u32 = (control & 0x7fffu) << 4u;
+    if ((control >> 15u) == 8u && first + 8u <= 262144u) { result[0] = first; }
+}
+
+// GS74DF's shift-two route accepts the published one- and three-member blocks.
 kernel fn world_74df_folded_selector(global u32* result, u32 selector, u32 control, u32 check_control) {
     if ((selector & 0xf8000000u) != 0x58000000u) { return; }
     if (check_control == 0u) {
@@ -46,7 +57,8 @@ kernel fn world_74df_folded_selector(global u32* result, u32 selector, u32 contr
         return;
     }
     let first: u32 = (control & 0x7fffu) << 4u;
-    if ((control >> 15u) == 1u && first < 262144u) { result[0] = first; }
+    let members: u32 = control >> 15u;
+    if ((members == 1u || members == 3u) && first < 262144u) { result[0] = first; }
 }
 
 // The bounded indexed route uses a nonnegative token: low16 is the mesh
@@ -92,7 +104,9 @@ kernel fn world_f7ca_mesh(global u32* mesh, global u32* packed, global u32* resu
     let vertices: u32 = (counts & 127u) + 1u;
     let first_triangle: u32 = (offsets >> 16u) | ((counts << 1u) & 0x10000u);
     if (first_triangle + triangles > primitives || (grouped != 0u && (vertices > 64u || triangles > 64u)) ||
-        (grouped == 2u && (vertices != 24u || triangles != 12u))) {
+        (grouped == 2u && (vertices != 24u || triangles != 12u)) ||
+        ((grouped == 3u || grouped == 4u) &&
+         (vertices * grouped > 128u || triangles * grouped > 128u))) {
         result[point] = 2u;
         return;
     }

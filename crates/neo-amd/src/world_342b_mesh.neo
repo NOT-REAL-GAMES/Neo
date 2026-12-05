@@ -1,0 +1,205 @@
+// Select the original raw external vertex V# and the first DWORD it reads.
+kernel fn world_342b_select_external(global u32* result, u32 control) {
+    result[0] = (control & 0x03000000u) == 0u ? 0x210u : 0x540u;
+    result[1] = (control << 4u) & 0x0ffffff0u;
+}
+
+// Checks one retired list DWORD and returns primary/secondary external byte
+// windows. Addresses are split at bit 32 to preserve the guest's 48-bit VA.
+kernel fn world_342b_mesh(global u32* mesh, global u32* packed, global u32* ordered,
+                         global u32* metadata, global u32* result,
+                         u32 points, u32 control, u32 external_slot, u32 header,
+                         u32 profile) {
+    let layered: bool = profile == 1u;
+    let bb19: bool = profile == 3u;
+    let typed_packed: bool = layered || bb19;
+    let last_slot: u32 = profile == 2u ? 13u : 12u;
+    let point: u32 = thread_id().x;
+    if (point >= points) { return; }
+    let output: u32 = point * 5u;
+    let mesh_bytes: u32 = metadata[5];
+    let packed_bytes: u32 = metadata[8];
+    let selected_slot: u32 = (control & 0x03000000u) == 0u ? 0x210u : 0x540u;
+    let base: u32 = (control << 4u) & 0x0ffffff0u;
+    let external_lo: u32 = metadata[9];
+    let external_hi_stride: u32 = metadata[10];
+    let external_hi: u32 = external_hi_stride & 0xffffu;
+    let external_bytes: u32 = metadata[11];
+    let header_lo: u32 = external_lo + base;
+    let header_hi: u32 = external_hi + (header_lo < external_lo ? 1u : 0u);
+    if (selected_slot != external_slot || (external_lo & 3u) != 0u ||
+        (external_hi_stride >> 16u) != 1u || metadata[12] != 0x30005004u ||
+        (external_hi == 0u && external_lo < 4096u) ||
+        external_bytes < 4u || base > external_bytes - 4u || header_hi > 0xffffu ||
+        header_lo != metadata[13] || header_hi != metadata[14]) {
+        result[output] = 6u;
+        return;
+    }
+
+    let cluster_count: u32 = mesh[0] & 0x1ffffu;
+    let entry: u32 = ordered[point];
+    let cluster: u32 = entry & 0xffffu;
+    if (cluster >= cluster_count || (typed_packed && (entry >> 16u) != 0u)) {
+        result[output] = 1u;
+        return;
+    }
+    let primitive_count: u32 = mesh[1];
+    let primitive_base: u32 = 12u + cluster_count * 16u;
+    if (primitive_base > mesh_bytes || primitive_count > (mesh_bytes - primitive_base) / 4u) {
+        result[output] = 2u;
+        return;
+    }
+    let cluster_word: u32 = 3u + cluster * 4u;
+    let counts: u32 = mesh[cluster_word];
+    let offsets: u32 = mesh[cluster_word + 1u];
+    let triangles: u32 = ((counts >> 7u) & 127u) + 1u;
+    let vertices: u32 = (counts & 127u) + 1u;
+    let first_triangle: u32 = (offsets >> 16u) | ((counts << 1u) & 0x10000u);
+    if (first_triangle + triangles > primitive_count) {
+        result[output] = 3u;
+        return;
+    }
+    for (u32 i = 0u; i < triangles; ++i) {
+        let encoded: u32 = mesh[primitive_base / 4u + first_triangle + i];
+        if ((encoded & 127u) >= vertices || ((encoded >> 7u) & 127u) >= vertices ||
+            ((encoded >> 14u) & 127u) >= vertices) {
+            result[output] = 4u;
+            return;
+        }
+    }
+    let first_vertex: u32 = (offsets & 0xffffu) | ((counts << 2u) & 0x10000u);
+    let index_base: u32 = primitive_base + primitive_count * 4u + first_vertex * 2u;
+    if (index_base + vertices * 2u > (mesh_bytes & 0xfffffffcu)) {
+        result[output] = 5u;
+        return;
+    }
+
+    let position_width: u32 = (control & 0x20000000u) != 0u ? 12u :
+                              (control & 0x10000000u) != 0u ? 4u : 8u;
+    let secondary_stride: u32 = (control & 0x40000000u) == 0u ? 0u :
+                                position_width == 12u ? 16u :
+                                position_width == 4u ? 8u : 12u;
+    // Check the product before reproducing the shader's 32-bit arithmetic.
+    if (header > (external_bytes - base) / position_width) {
+        result[output] = 7u;
+        return;
+    }
+    let secondary_base: u32 = base + header * position_width;
+    if (external_bytes - base < 32u + position_width ||
+        external_bytes - secondary_base < 36u + position_width) {
+        result[output] = 7u;
+        return;
+    }
+
+    if (typed_packed) {
+        if ((packed[0] & 15u) != 2u || packed[27] > 2u) {
+            result[output] = 19u;
+            return;
+        }
+        for (u32 index = 24u; index < 32u; ++index) {
+            if (index != 27u && (packed[index] & 0x7f800000u) == 0x7f800000u) {
+                result[output] = 19u;
+                return;
+            }
+        }
+    }
+    let streams: u32 = bb19 ? 7u : layered ? 10u : 4u;
+    u32 primary_begin = 0xffffffffu;
+    u32 primary_end = 0u;
+    u32 secondary_begin = 0xffffffffu;
+    u32 secondary_end = 0u;
+    for (u32 i = 0u; i < vertices; ++i) {
+        let address: u32 = index_base + i * 2u;
+        let pair: u32 = mesh[address / 4u];
+        let vertex: u32 = ((address & 2u) == 0u ? pair : pair >> 16u) & 0xffffu;
+
+        // Positive controls can repeat the header (zero stride). Every load
+        // still fits in the supplied original packed buffer.
+        for (u32 stream = 0u; stream < streams; ++stream) {
+            let slot: u32 = bb19 ?
+                (stream < 2u ? stream : stream < 4u ? stream + 1u : stream == 4u ? 12u : stream + 9u) :
+                layered ? (stream < 5u ? stream : stream < 9u ? stream + 7u : 18u) :
+                (stream == 2u ? 3u : stream == 3u ? last_slot : stream);
+            let record: u32 = packed[slot];
+            let mode: u32 = record & 15u;
+            let stride: u32 = (record >> 3u) & 60u;
+            let start: u32 = ((record >> 7u) & 0xfffffffcu) + vertex * stride;
+            let uv: bool = slot == 3u || slot == 4u || slot == 14u || slot == 15u;
+            let width: u32 = slot == 0u ? 8u :
+                             slot == 1u ? (mode == 6u ? 4u : 12u) :
+                             (uv && mode == 2u ? 8u : 4u);
+            if (start + width > packed_bytes) {
+                result[output] = 8u + stream;
+                return;
+            }
+            if (typed_packed && ((uv && width == 8u) || (slot == 1u && width == 12u))) {
+                for (u32 word = 0u; word < width / 4u; ++word) {
+                    if ((packed[start / 4u + word] & 0x7f800000u) == 0x7f800000u) {
+                        result[output] = 8u + stream;
+                        return;
+                    }
+                }
+            }
+        }
+
+        let offset: u32 = vertex * position_width;
+        let extra: u32 = vertex * secondary_stride;
+        if (offset > external_bytes - base - 32u - position_width ||
+            extra > external_bytes - secondary_base - 36u - position_width) {
+            result[output] = 7u;
+            return;
+        }
+        let primary: u32 = base + 32u + offset;
+        let secondary: u32 = secondary_base + 32u + extra;
+        primary_begin = primary < primary_begin ? primary : primary_begin;
+        let end: u32 = primary + position_width;
+        primary_end = end > primary_end ? end : primary_end;
+        // All-ones primary records skip this branch. Proving the superset
+        // permits a single dispatch without reading beyond the verified V#.
+        secondary_begin = secondary < secondary_begin ? secondary : secondary_begin;
+        let extra_end: u32 = secondary + 4u + position_width;
+        secondary_end = extra_end > secondary_end ? extra_end : secondary_end;
+    }
+
+    // Submitted read-only list, mesh, and packed inputs are distinct. Their
+    // original byte ranges cannot alias the selected external reached ranges.
+    // The three ranges within the external V# may overlap each other.
+    for (u32 left = 0u; left < 3u; ++left) {
+        let lo: u32 = metadata[left * 3u];
+        let hi: u32 = metadata[left * 3u + 1u];
+        let len: u32 = metadata[left * 3u + 2u];
+        let end_lo: u32 = lo + len;
+        let end_hi: u32 = hi + (end_lo < lo ? 1u : 0u);
+        if (hi > 0xffffu || end_hi > 0xffffu || (hi == 0u && lo < 4096u) ||
+            (lo & 3u) != 0u || len == 0u) {
+            result[output] = 18u;
+            return;
+        }
+        for (u32 right = left + 1u; right < 6u; ++right) {
+            let from_input: bool = right < 3u;
+            let other_input: u32 = from_input ? right * 3u : 0u;
+            let start: u32 = right == 3u ? base : right == 4u ? primary_begin : secondary_begin;
+            let stop: u32 = right == 3u ? base + 4u : right == 4u ? primary_end : secondary_end;
+            let other_lo: u32 = from_input ? metadata[other_input] : external_lo + start;
+            let other_hi: u32 = from_input ? metadata[other_input + 1u] :
+                                external_hi + (other_lo < external_lo ? 1u : 0u);
+            let other_end_lo: u32 = from_input ? other_lo + metadata[other_input + 2u] :
+                                    external_lo + stop;
+            let other_end_hi: u32 = from_input ?
+                 other_hi + (other_end_lo < other_lo ? 1u : 0u) :
+                 external_hi + (other_end_lo < external_lo ? 1u : 0u);
+            if (other_hi > 0xffffu || other_end_hi > 0xffffu ||
+                ((hi < other_end_hi || (hi == other_end_hi && lo < other_end_lo)) &&
+                 (other_hi < end_hi || (other_hi == end_hi && other_lo < end_lo)))) {
+                result[output] = 18u;
+                return;
+            }
+        }
+    }
+
+    result[output + 1u] = primary_begin;
+    result[output + 2u] = primary_end;
+    result[output + 3u] = secondary_begin;
+    result[output + 4u] = secondary_end;
+    result[output] = 0u;
+}

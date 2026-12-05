@@ -1,0 +1,91 @@
+// One validation thread per retired compact word. In the raw selector mode
+// each word selects one mesh cluster and one object remap for 128 GFX lanes.
+kernel fn world_gs_5aaf_mesh(global u32* entries, global u32* mesh, global u32* packed,
+                            global u32* remaps, global u32* current, global u32* previous,
+                            global u32* result, u32 points, u32 mesh_bytes, u32 packed_bytes,
+                            u32 object_rows, u32 mask_rows, u32 atlas_width) {
+    let point: u32 = thread_id().x;
+    if (point >= points) { return; }
+    let word: u32 = entries[point];
+    let cluster: u32 = word & 65535u;
+    let row: u32 = word >> 16u;
+    let clusters: u32 = mesh[0] & 131071u;
+    let primitives: u32 = mesh[1];
+    let primitive_base: u32 = 12u + clusters * 16u;
+    if (word >= 0x80000000u || cluster >= clusters || row >= object_rows ||
+        primitive_base > mesh_bytes || primitives > (mesh_bytes - primitive_base) / 4u) {
+        result[point] = 1u;
+        return;
+    }
+    let object: u32 = remaps[row] & 65535u;
+    if (object >= object_rows || (object >> 5u) >= mask_rows) {
+        result[point] = 2u;
+        return;
+    }
+    let matrix: u32 = object * 16u;
+    for (u32 i = 0u; i < 12u; ++i) {
+        if ((current[matrix + i] & 0x7f800000u) == 0x7f800000u ||
+            (previous[matrix + i] & 0x7f800000u) == 0x7f800000u) {
+            result[point] = 2u;
+            return;
+        }
+    }
+    let counts: u32 = mesh[3u + cluster * 4u];
+    let offsets: u32 = mesh[4u + cluster * 4u];
+    let vertices: u32 = (counts & 127u) + 1u;
+    let triangles: u32 = ((counts >> 7u) & 127u) + 1u;
+    let first_triangle: u32 = (offsets >> 16u) | ((counts << 1u) & 65536u);
+    if (first_triangle + triangles > primitives) {
+        result[point] = 3u;
+        return;
+    }
+    for (u32 i = 0u; i < triangles; ++i) {
+        let primitive: u32 = mesh[primitive_base / 4u + first_triangle + i];
+        if ((primitive & 127u) >= vertices || ((primitive >> 7u) & 127u) >= vertices ||
+            ((primitive >> 14u) & 127u) >= vertices) {
+            result[point] = 3u;
+            return;
+        }
+    }
+    let first_vertex: u32 = (offsets & 65535u) | ((counts << 2u) & 65536u);
+    let indices: u32 = primitive_base + 4u * primitives + 2u * first_vertex;
+    if (((indices + 2u * vertices + 3u) & 0xfffffffcu) > mesh_bytes) {
+        result[point] = 4u;
+        return;
+    }
+    // +0x84c uses 8 bytes, +0x510 uses 4 bytes when slot 1 is format 6,
+    // and +0x544 reads the third stream's DWORD.
+    if ((packed[0] & 15u) != 2u || (packed[1] & 15u) != 6u || (packed[2] & 15u) != 1u ||
+        (atlas_width == 0u ? packed[27] != 2u : packed[27] > 1u)) {
+        result[point] = 5u;
+        return;
+    }
+    // GS9546 takes the row byte from +0x34 of local+0x30's object record,
+    // clamps it to the decoded atlas rows, then adds the packed UNORM blue byte.
+    let fragment: u32 = atlas_width & 7u;
+    let rows: u32 = atlas_width >> (8u - fragment);
+    let attributes: u32 = previous[matrix + 13u];
+    let row: u32 = attributes < 0x80000000u ? attributes >> 24u : 0u;
+    let row_base: u32 = atlas_width == 0u ? 0u : (256u >> fragment) * (row < rows ? row : rows - 1u);
+    for (u32 i = 0u; i < vertices; ++i) {
+        let addr: u32 = indices + 2u * i;
+        let raw: u32 = mesh[addr / 4u];
+        let vertex: u32 = ((addr & 2u) == 0u ? raw : raw >> 16u) & 65535u;
+        for (u32 slot = 0u; slot < 3u; ++slot) {
+            let stream: u32 = packed[slot];
+            let width: u32 = slot == 0u ? 8u : 4u;
+            let stride: u32 = (stream >> 3u) & 60u;
+            let offset: u32 = ((stream >> 7u) & 0xfffffffcu) + vertex * stride;
+            if (stride < width || offset < 128u || offset + width > packed_bytes) {
+                result[point] = 6u;
+                return;
+            }
+            if (atlas_width != 0u && slot == 1u &&
+                row_base + ((packed[offset / 4u] >> 16u) & 255u) >= atlas_width) {
+                result[point] = 7u;
+                return;
+            }
+        }
+    }
+    result[point] = 0u;
+}

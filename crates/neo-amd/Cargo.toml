@@ -8,4 +8,4 @@ description = "Neo backend that emits native AMD RDNA machine code and dispatche
 [dependencies]
 neo-lang.workspace = true
 image.workspace = true
-amd-direct = { path = "/home/tremor/amd-direct" }
+amd-direct = { path = "../../../amd-direct" }

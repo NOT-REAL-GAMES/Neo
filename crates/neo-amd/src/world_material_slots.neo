@@ -1,0 +1,255 @@
+// The world profiles use four or five ordinary fields and an optional array.
+// The shared snapshot reserves six field positions followed by the four
+// sampler rows for slots 0x42, 0x43, 0x4b and 0x52.
+kernel fn world_material_slots(global u32* snapshot, global u32* results, u32 slot_count) {
+    for (u32 i = 0u; i < 4u; ++i) {
+        let sampler: u32 = 6u + i * 4u;
+        let mode: u32 = i < 2u ? 0u : 0x400u;
+        let filter: u32 = i == 0u ? 0x06500000u : (i == 1u ? 0x0a500000u : 0x0af00000u);
+        if (snapshot[sampler] != mode || snapshot[sampler + 1u] != 0x00fff000u ||
+            snapshot[sampler + 2u] != filter || snapshot[sampler + 3u] != 0u) {
+            results[0] = 1u;
+            return;
+        }
+    }
+    for (u32 i = 0u; i < slot_count; ++i) {
+        let slot: u32 = snapshot[i];
+        if (slot >= 131072u) {
+            results[0] = 2u;
+            return;
+        }
+        results[i + 1u] = slot;
+    }
+    results[0] = 0u;
+}
+
+// PS3448 reads six material fields and sampler slots 0x4b, 0x50 and 0x52.
+kernel fn world_terrain_material_slots(global u32* snapshot, global u32* results, u32 slot_count) {
+    for (u32 i = 0u; i < 3u; ++i) {
+        let sampler: u32 = 6u + i * 4u;
+        let mode: u32 = i == 1u ? 0x7b6u : 0x400u;
+        if (snapshot[sampler] != mode || snapshot[sampler + 1u] != 0x00fff000u ||
+            snapshot[sampler + 2u] != 0x0af00000u || snapshot[sampler + 3u] != 0u) {
+            results[0] = 1u;
+            return;
+        }
+    }
+    for (u32 i = 0u; i < slot_count; ++i) {
+        let slot: u32 = snapshot[i];
+        if (slot >= 131072u) {
+            results[0] = 2u;
+            return;
+        }
+        results[i + 1u] = slot;
+    }
+    results[0] = 0u;
+}
+
+// PSA93A follows the three child arrays and three or four active lists in frame +0x50.
+// Validate the observed list shape before reading any of its texture indices.
+kernel fn world_a93a_dynamic_slots(global u32* snapshot, global u32* results, u32 layer_words) {
+    if (layer_words != 209u && layer_words != 221u) {
+        results[0] = 3u;
+        return;
+    }
+    let child_c8: u32 = layer_words;
+    let child_d8: u32 = child_c8 + 12u;
+    let list_c: u32 = snapshot[3];
+    let list_10: u32 = snapshot[4];
+    let list_1c: u32 = snapshot[7];
+    let flags: u32 = snapshot[8];
+    let has_final_layer: bool = layer_words == 221u;
+    if ((has_final_layer && (flags != 0x034400f0u || snapshot[9] != 0x00400374u)) ||
+        (!has_final_layer && (flags != 0x03440070u || snapshot[9] != 0x00400344u))) {
+        results[0] = 3u;
+        return;
+    }
+    if (snapshot[0] != 0u || snapshot[1] != 0u || snapshot[2] != 0x00300028u ||
+        list_c != 0x10200028u || list_10 != 0x105c0048u || snapshot[5] != 0x004000a4u ||
+        snapshot[6] != 0x003000a4u || list_1c != 0x30e000a4u ||
+        snapshot[child_d8 + 2u] != 0x00ff6000u ||
+        snapshot[child_d8 + 8u] != 0u) {
+        results[0] = 3u;
+        return;
+    }
+
+    for (u32 i = 0u; i < 3u; ++i) {
+        results[1u + i] = snapshot[child_d8 + 9u + i];
+    }
+    results[4] = snapshot[child_c8];
+    results[5] = snapshot[child_c8 + 2u];
+    results[6] = snapshot[(list_c & 0xffffu) / 4u];
+    let row_10: u32 = (list_10 & 0xffffu) / 4u;
+    for (u32 i = 0u; i < 4u; ++i) {
+        results[7u + i] = snapshot[row_10 + 18u + i];
+    }
+    let base_1c: u32 = (list_1c & 0xffffu) / 4u;
+    let stride_1c: u32 = ((list_1c >> 16u) & 0xfffu) / 4u;
+    for (u32 row = 0u; row < (list_1c >> 28u); ++row) {
+        for (u32 i = 0u; i < 4u; ++i) {
+            results[11u + 4u * row + i] = snapshot[base_1c + row * stride_1c + i];
+        }
+    }
+    if (has_final_layer) {
+        let row_20: u32 = (flags >> 16u) / 4u;
+        for (u32 i = 0u; i < 3u; ++i) {
+            results[23u + i] = snapshot[row_20 + i];
+        }
+    } else {
+        for (u32 i = 23u; i <= 25u; ++i) {
+            results[i] = 0u;
+        }
+    }
+    for (u32 i = 1u; i <= 25u; ++i) {
+        let slot: u32 = results[i];
+        if (slot >= 131072u || (i <= 3u && slot == 0u)) {
+            results[0] = 2u;
+            return;
+        }
+    }
+    results[0] = 0u;
+}
+
+// PSA93A has two original 0x5c-byte records under list +0x10.
+kernel fn world_a93a_two_layer_slots(global u32* snapshot, global u32* results) {
+    const u32 child_c8 = 56u;
+    const u32 child_d8 = child_c8 + 12u;
+    let list_10: u32 = snapshot[4];
+    if (snapshot[0] != 0u || snapshot[1] != 0u || snapshot[2] != 0x00300028u ||
+        snapshot[3] != 0x00200028u || list_10 != 0x205c0028u ||
+        snapshot[5] != 0x004000e0u || snapshot[6] != 0x003000e0u ||
+        snapshot[7] != 0x00e000e0u || snapshot[8] != 0x00e00020u ||
+        snapshot[9] != 0x004000e0u || snapshot[child_d8 + 2u] != 0x00ff6000u ||
+        snapshot[child_d8 + 8u] != 0u) {
+        results[0] = 3u;
+        return;
+    }
+    for (u32 i = 1u; i <= 25u; ++i) {
+        results[i] = 0u;
+    }
+    for (u32 i = 0u; i < 3u; ++i) {
+        results[1u + i] = snapshot[child_d8 + 9u + i];
+    }
+    results[4] = snapshot[child_c8];
+    results[5] = snapshot[child_c8 + 2u];
+
+    let first: u32 = (list_10 & 0xffffu) / 4u;
+    let stride: u32 = ((list_10 >> 16u) & 0xfffu) / 4u;
+    let count: u32 = list_10 >> 28u;
+    for (u32 row = 0u; row < count; ++row) {
+        for (u32 i = 0u; i < 4u; ++i) {
+            results[7u + row * 4u + i] = snapshot[first + row * stride + 18u + i];
+        }
+    }
+    for (u32 i = 1u; i <= 25u; ++i) {
+        let slot: u32 = results[i];
+        if (slot >= 131072u || (i <= 5u && slot == 0u)) {
+            results[0] = 2u;
+            return;
+        }
+    }
+    results[0] = 0u;
+}
+
+// PS86BC uses one BC1 UNORM slot and one BC1 sRGB slot from the selected pair.
+kernel fn world_dither_material_slots(global u32* snapshot, global u32* results) {
+    let unorm: u32 = snapshot[0];
+    let srgb: u32 = snapshot[1];
+    if (unorm >= 131072u || srgb >= 131072u) {
+        results[0] = 1u;
+        return;
+    }
+    results[1] = unorm;
+    results[2] = srgb;
+    results[0] = 0u;
+}
+
+// Empty layer lists can accompany either measured D8 array size.
+kernel fn world_a93a_short_dynamic_slots(global u32* snapshot, global u32* results) {
+    const u32 child_c8 = 10u;
+    const u32 child_d8 = 22u;
+    let array_control: u32 = snapshot[child_d8 + 2u];
+    let has_c8_images: bool = array_control == 0x00ff6000u;
+    if (snapshot[0] != 0u || snapshot[1] != 0u || snapshot[2] != 0x00300028u ||
+        snapshot[3] != 0x00200028u || snapshot[4] != 0x005c0028u ||
+        snapshot[5] != 0x00400028u || snapshot[6] != 0x00300028u ||
+        snapshot[7] != 0x00e00028u || snapshot[8] != 0x00280000u ||
+        snapshot[9] != 0x00400028u || (!has_c8_images && array_control != 0x00ff4000u) ||
+        snapshot[child_d8 + 8u] != 0u) {
+        results[0] = 3u;
+        return;
+    }
+    if (!has_c8_images) {
+        for (u32 i = 0u; i < 12u; ++i) {
+            if (snapshot[child_c8 + i] != 0u) {
+                results[0] = 3u;
+                return;
+            }
+        }
+    }
+    for (u32 i = 0u; i < 3u; ++i) {
+        let slot: u32 = snapshot[child_d8 + 9u + i];
+        if (slot == 0u || slot >= 131072u) {
+            results[0] = 2u;
+            return;
+        }
+        results[1u + i] = slot;
+    }
+    for (u32 i = 4u; i <= 25u; ++i) {
+        results[i] = 0u;
+    }
+    if (has_c8_images) {
+        let c8_first: u32 = snapshot[child_c8];
+        let c8_second: u32 = snapshot[child_c8 + 2u];
+        if (c8_first == 0u || c8_second == 0u || c8_first >= 131072u || c8_second >= 131072u) {
+            results[0] = 2u;
+            return;
+        }
+        results[4] = c8_first;
+        results[5] = c8_second;
+    }
+    results[0] = 0u;
+}
+
+// The checked PSA93A record uses the +0x60 and +0x64 images and skips +0x7c.
+kernel fn world_a93a_frame_record_slots(global u32* record, global u32* results) {
+    if (record[30] != 1u || record[31] != 0u) {
+        results[0] = 3u;
+        return;
+    }
+    results[1] = record[3];
+    results[2] = record[7];
+    results[3] = record[8];
+    results[4] = record[24];
+    results[5] = record[25];
+    for (u32 i = 1u; i <= 5u; ++i) {
+        let slot: u32 = results[i];
+        if (slot == 0u || slot >= 131072u) {
+            results[0] = 2u;
+            return;
+        }
+    }
+    results[0] = 0u;
+}
+
+// PSE959 uses four material indices followed by one index in every active layer row.
+kernel fn world_e959_texture_slots(global u32* snapshot, global u32* results,
+                                   u32 layer_count, u32 texture_count) {
+    for (u32 i = 0u; i < 4u; ++i) {
+        let slot: u32 = snapshot[i];
+        if (slot >= texture_count) {
+            results[0] = 1u;
+            return;
+        }
+        results[1u + i] = slot;
+    }
+    for (u32 row = 0u; row < layer_count; ++row) {
+        let slot: u32 = snapshot[4u + row * 36u + 35u];
+        if (slot >= texture_count) {
+            results[0] = 1u;
+            return;
+        }
+        results[5u + row] = slot;
+    }
+    results[0] = 0u;
+}

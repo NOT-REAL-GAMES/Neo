@@ -26,9 +26,20 @@
 #define NEO_RENDERER_HAS_GUEST_RAW_IMAGE_COPY 1
 #define NEO_RENDERER_HAS_GUEST_WORKLIST 1
 #define NEO_RENDERER_HAS_GUEST_TILE_LIST 1
+#define NEO_RENDERER_HAS_GUEST_TILE_LIST_CLEAR 1
 #define NEO_RENDERER_HAS_GUEST_TILE_LIST_COLOR 1
 #define NEO_RENDERER_HAS_GUEST_SCENE_COUNTER_CLEAR 1
 #define NEO_RENDERER_HAS_GUEST_CULL 1
+#define NEO_RENDERER_HAS_GUEST_BVH_BOUNDS 1
+#define NEO_RENDERER_HAS_GUEST_BVH_MORTON 1
+#define NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM_CLEAR 1
+#define NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM 1
+#define NEO_RENDERER_HAS_GUEST_BVH_SORT 1
+#define NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM_SCAN 1
+#define NEO_RENDERER_HAS_GUEST_BVH_TOPOLOGY 1
+#define NEO_RENDERER_HAS_GUEST_BVH_RADIX_PASS 1
+#define NEO_RENDERER_HAS_GUEST_STATIC_PLANE_CULL 1
+#define NEO_RENDERER_HAS_GUEST_CLUSTER_PLANE_CULL 1
 #define NEO_RENDERER_HAS_GUEST_CLUSTER_CULL 1
 #define NEO_RENDERER_HAS_GUEST_INDIRECT_POINT 1
 #define NEO_RENDERER_HAS_GUEST_INDIRECT_POINT_BATCH 1
@@ -57,11 +68,25 @@
 #define NEO_RENDERER_HAS_GUEST_WORLD_MRT_BB19 1
 #define NEO_RENDERER_HAS_GUEST_WORLD_MRT_175D 1
 #define NEO_RENDERER_HAS_GUEST_WORLD_MRT_53EF 1
+#define NEO_RENDERER_HAS_GUEST_WORLD_MRT_EAF9 1
+#define NEO_RENDERER_HAS_GUEST_WORLD_MRT_E075 1
+#define NEO_RENDERER_HAS_GUEST_WORLD_MRT_E959 1
+#define NEO_RENDERER_HAS_GUEST_WORLD_MRT_5AAF 1
+#define NEO_RENDERER_HAS_GUEST_WORLD_MRT_9546 1
 #define NEO_RENDERER_HAS_GUEST_WORLD_MRT_A209 1
+#define NEO_RENDERER_HAS_GUEST_WORLD_MRT_A209_FOLD3 1
+#define NEO_RENDERER_HAS_GUEST_WORLD_MRT_3E75 1
 #define NEO_RENDERER_HAS_GUEST_WORLD_MRT_74DF 1
+#define NEO_RENDERER_HAS_GUEST_WORLD_MRT_74DF_FOLD3 1
 #define NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED 1
+#define NEO_RENDERER_HAS_GUEST_WORLD_MRT_C94D_907E 1
+#define NEO_RENDERER_HAS_GUEST_WORLD_MRT_INDEXED 1
+#define NEO_RENDERER_HAS_GUEST_WORLD_MRT_INDEXED_2897 1
+#define NEO_RENDERER_HAS_GUEST_WORLD_MRT_16D7 1
 #define NEO_RENDERER_HAS_GUEST_WORKLIST_PACKED_CLEAR 1
 #define NEO_RENDERER_HAS_GUEST_PACKED_GRID 1
+#define NEO_RENDERER_HAS_GUEST_PACKED_GRID_HALF_DOT 1
+#define NEO_RENDERER_HAS_GUEST_PACKED_GRID_D16_COPY 1
 #define NEO_RENDERER_HAS_GUEST_PACKED_GRID_TRANSFORM 1
 #define NEO_RENDERER_HAS_GUEST_PACKED_GRID_SMALL_PROJECT 1
 #define NEO_RENDERER_HAS_GUEST_PACKED_GRID_SCATTER 1
@@ -73,6 +98,9 @@
 #define NEO_RENDERER_HAS_GUEST_DIRECT_SKIN_POINT_BATCH 1
 #define NEO_RENDERER_HAS_GUEST_DEPTH_ATLAS 1
 #define NEO_RENDERER_HAS_GPU_DEPTH_ATLAS_VALIDATION 1
+#define NEO_RENDERER_HAS_GUEST_DEPTH_ATLAS_TABLE 1
+#define NEO_RENDERER_HAS_GUEST_DEPTH_ATLAS_WEIGHTED 1
+#define NEO_RENDERER_HAS_GUEST_DEPTH_ATLAS_703E 1
 #define NEO_RENDERER_HAS_GUEST_COLOR_ATLAS 1
 #define NEO_RENDERER_HAS_GUEST_INDEXED_VANITY 1
 #define NEO_RENDERER_HAS_GUEST_INDEXED_VANITY_ALPHA8 1
@@ -99,6 +127,8 @@
 #define NEO_RENDERER_HAS_GUEST_BLOCK_BC1 1
 #define NEO_RENDERER_HAS_GUEST_ATLAS_BC1 1
 #define NEO_RENDERER_HAS_GUEST_STENCIL_FILTER 1
+#define NEO_RENDERER_HAS_GUEST_STENCIL_MATERIAL 1
+#define NEO_RENDERER_HAS_GUEST_RGB10_CLEAR 1
 #define NEO_RENDERER_HAS_GUEST_BLOCK_COPY 1
 #define NEO_RENDERER_HAS_GUEST_MRT 1
 #define NEO_RENDERER_HAS_GUEST_MRT_EXTENDED_VIEWS 1
@@ -136,6 +166,8 @@
 #define NEO_RENDERER_HAS_GUEST_VOLUME_SCENE 1
 #define NEO_RENDERER_HAS_GUEST_VOLUME_SCENE_SEQUENCE 1
 #define NEO_RENDERER_HAS_GUEST_RECIPROCAL 1
+#define NEO_RENDERER_HAS_GUEST_TILE_LIST_SETUP 1
+#define NEO_RENDERER_HAS_GUEST_TILE_LIST_RASTER_SETUP 1
 #endif
 
 #include <stddef.h>
@@ -542,6 +574,252 @@ typedef int32_t (*NeoGuestCullRead)(void* userdata, uint64_t address,
                                     uint8_t* output, size_t size);
 #endif
 
+#if defined(NEO_RENDERER_HAS_GUEST_BVH_BOUNDS) || defined(NEO_RENDERER_HAS_GUEST_BVH_MORTON) || \
+    defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM_CLEAR) || defined(NEO_RENDERER_HAS_GUEST_BVH_SORT) || \
+    defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM) || defined(NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM_SCAN) || \
+    defined(NEO_RENDERER_HAS_GUEST_BVH_TOPOLOGY) || defined(NEO_RENDERER_HAS_GUEST_BVH_RADIX_PASS) || \
+    defined(NEO_RENDERER_HAS_GUEST_BVH_LEAF)
+typedef struct NeoGuestBvhDispatchRequest {
+    uint32_t struct_size;
+    /* Raw DISPATCH_DIRECT dimensions. With initiator 0x61 these are thread counts. */
+    uint32_t groups[3];
+    uint32_t threads[3];
+    uint32_t initiator;
+    uint32_t rsrc1;
+    uint32_t rsrc2;
+    uint32_t rsrc3;
+    uint32_t user_data[15];
+} NeoGuestBvhDispatchRequest;
+#endif
+
+#ifdef NEO_RENDERER_HAS_GUEST_BVH_BOUNDS
+/* Replay the bounds dispatch with ordered guest inputs. The six floats are
+ * copied to output after the native fence. The caller publishes them to guest memory. */
+int32_t neo_renderer_execute_guest_bvh_bounds(
+    NeoRenderer* renderer, const NeoGuestBvhDispatchRequest* request, const uint32_t* code,
+    size_t code_dwords, NeoGuestCullRead read, void* userdata, uint64_t expected_output_guest_va,
+    uint8_t* output, size_t output_bytes, char* error, size_t error_cap);
+#endif
+
+#ifdef NEO_RENDERER_HAS_GUEST_BVH_MORTON
+/* Replay the ordered Morton pass and copy its completed records to output.
+ * The caller publishes the reserved slice to guest memory. */
+int32_t neo_renderer_execute_guest_bvh_morton(
+    NeoRenderer* renderer, const NeoGuestBvhDispatchRequest* request, const uint32_t* code,
+    size_t code_dwords, NeoGuestCullRead read, void* userdata, uint64_t expected_output_guest_va,
+    uint8_t* output, size_t output_bytes, char* error, size_t error_cap);
+#endif
+
+#ifdef NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM_CLEAR
+/* Check the inline histogram V# and replay its clear in private storage. */
+int32_t neo_renderer_validate_guest_bvh_histogram_clear(
+    const NeoGuestBvhDispatchRequest* request, const uint32_t* code, size_t code_dwords,
+    NeoGuestBufferRange* output, char* error, size_t error_cap);
+int32_t neo_renderer_execute_guest_bvh_histogram_clear(
+    NeoRenderer* renderer, const NeoGuestBvhDispatchRequest* request, const uint32_t* code,
+    size_t code_dwords, uint64_t expected_output_guest_va, uint8_t* output, size_t output_bytes,
+    char* error, size_t error_cap);
+#endif
+
+#ifdef NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM
+typedef struct NeoGuestBvhHistogramViews {
+    NeoGuestBufferRange descriptor_block;
+    NeoGuestBufferRange morton_records;
+    /* The contiguous histogram, per-group scratch, and digit counters. */
+    NeoGuestBufferRange outputs[3];
+} NeoGuestBvhHistogramViews;
+
+int32_t neo_renderer_validate_guest_bvh_histogram(
+    const NeoGuestBvhDispatchRequest* request, const uint32_t* code, size_t code_dwords,
+    NeoGuestBvhHistogramViews* output, char* error, size_t error_cap);
+int32_t neo_renderer_execute_guest_bvh_histogram(
+    NeoRenderer* renderer, const NeoGuestBvhDispatchRequest* request, const uint32_t* code,
+    size_t code_dwords, NeoGuestCullRead read, void* userdata, uint64_t expected_output_guest_va,
+    uint8_t* output, size_t output_bytes, char* error, size_t error_cap);
+#endif
+
+#ifdef NEO_RENDERER_HAS_GUEST_BVH_HISTOGRAM_SCAN
+typedef struct NeoGuestBvhHistogramScanViews {
+    NeoGuestBufferRange descriptor_block;
+    NeoGuestBufferRange histogram;
+} NeoGuestBvhHistogramScanViews;
+
+/* The caller proves the ordered FC30 retirement and publishes only the histogram. */
+int32_t neo_renderer_validate_guest_bvh_histogram_scan(
+    const NeoGuestBvhDispatchRequest* request, const uint32_t* code, size_t code_dwords,
+    NeoGuestBvhHistogramScanViews* output, char* error, size_t error_cap);
+int32_t neo_renderer_execute_guest_bvh_histogram_scan(
+    NeoRenderer* renderer, const NeoGuestBvhDispatchRequest* request, const uint32_t* code,
+    size_t code_dwords, uint32_t producer_groups, NeoGuestCullRead read, void* userdata,
+    uint64_t expected_output_guest_va, uint8_t* output, size_t output_bytes, char* error, size_t error_cap);
+#endif
+
+#ifdef NEO_RENDERER_HAS_GUEST_BVH_RADIX_PASS
+typedef struct NeoGuestBvhRadixPlan NeoGuestBvhRadixPlan;
+typedef struct NeoGuestBvhRadixViews {
+    NeoGuestBufferRange descriptor_block;
+    NeoGuestBufferRange source;
+    NeoGuestBufferRange destination;
+    NeoGuestBufferRange prefix_row;
+    NeoGuestBufferRange scratch;
+    NeoGuestBufferRange counter;
+    uint32_t digit;
+    uint32_t reserved;
+} NeoGuestBvhRadixViews;
+typedef struct NeoGuestBvhRadixOutput {
+    NeoGuestBufferRange range;
+    uint8_t* data;
+} NeoGuestBvhRadixOutput;
+
+enum {
+    NEO_GUEST_BVH_RADIX_READ_DESCRIPTOR_BLOCK = 0,
+    NEO_GUEST_BVH_RADIX_READ_MORTON_RECORDS = 1,
+    NEO_GUEST_BVH_RADIX_READ_SCANNED_HISTOGRAM = 2,
+    NEO_GUEST_BVH_RADIX_READ_SCRATCH = 3,
+    NEO_GUEST_BVH_RADIX_READ_INITIALIZED_COUNTER = 4,
+};
+
+typedef int32_t (*NeoGuestBvhRadixRead)(void* userdata, uint32_t role, uint64_t address,
+                                        uint8_t* output, size_t bytes);
+
+int32_t neo_renderer_inspect_guest_bvh_radix_pass(
+    const NeoGuestBvhDispatchRequest* request, const uint32_t* code, size_t code_dwords,
+    NeoGuestBvhRadixViews* views, char* error, size_t error_cap);
+int32_t neo_renderer_validate_guest_bvh_radix_pass(
+    const NeoGuestBvhDispatchRequest* request, const uint32_t* code, size_t code_dwords,
+    NeoGuestBvhRadixRead read, void* userdata, NeoGuestBvhRadixPlan** plan,
+    NeoGuestBvhRadixViews* views, char* error, size_t error_cap);
+/* Supply destination records, tagged scratch and current counter in that order. */
+int32_t neo_renderer_execute_guest_bvh_radix_pass(
+    NeoRenderer* renderer, const NeoGuestBvhRadixPlan* plan, const NeoGuestBvhRadixOutput* outputs,
+    size_t output_count, char* error, size_t error_cap);
+void neo_renderer_destroy_guest_bvh_radix_pass(NeoGuestBvhRadixPlan* plan);
+#endif
+
+#ifdef NEO_RENDERER_HAS_GUEST_BVH_TOPOLOGY
+typedef struct NeoGuestBvhTopologyViews {
+    NeoGuestBufferRange work;
+    NeoGuestBufferRange lookup;
+    NeoGuestBufferRange morton;
+    NeoGuestBufferRange parent_root;
+    /* Leaf remap, internal nodes and parent links after the root DWORD. */
+    NeoGuestBufferRange outputs[3];
+} NeoGuestBvhTopologyViews;
+
+/* Resolve the typed views from the exact original 280-byte work upload. */
+int32_t neo_renderer_validate_guest_bvh_topology(
+    const NeoGuestBvhDispatchRequest* request, const uint32_t* code, size_t code_dwords,
+    const uint8_t* work_upload, size_t work_bytes, NeoGuestBvhTopologyViews* output,
+    char* error, size_t error_cap);
+/* Return verified bytes packed in outputs[] order after the native fence. */
+int32_t neo_renderer_execute_guest_bvh_topology(
+    NeoRenderer* renderer, const NeoGuestBvhDispatchRequest* request, const uint32_t* code,
+    size_t code_dwords, NeoGuestCullRead read, void* userdata,
+    const NeoGuestBvhTopologyViews* expected_views, uint8_t* output, size_t output_bytes,
+    char* error, size_t error_cap);
+#endif
+
+#ifdef NEO_RENDERER_HAS_GUEST_BVH_LEAF
+typedef struct NeoGuestBvhLeafPlan NeoGuestBvhLeafPlan;
+typedef struct NeoGuestBvhLeafViews {
+    NeoGuestBufferRange work;
+    NeoGuestBufferRange geometry_flags;
+    NeoGuestBufferRange positions;
+    NeoGuestBufferRange object_ids;
+    /* Zero ranges when the original mode does not consume F961. */
+    NeoGuestBufferRange remap;
+    NeoGuestBufferRange link_storage;
+} NeoGuestBvhLeafViews;
+
+typedef struct NeoGuestBvhLeafPrepared {
+    NeoGuestBvhLeafPlan* plan;
+    size_t range_count;
+    size_t output_bytes;
+} NeoGuestBvhLeafPrepared;
+
+typedef enum NeoGuestBvhLeafReadKind {
+    NEO_GUEST_BVH_LEAF_READ_WORK = 0,
+    NEO_GUEST_BVH_LEAF_READ_GEOMETRY = 1,
+    NEO_GUEST_BVH_LEAF_READ_F961_REMAP = 2,
+    NEO_GUEST_BVH_LEAF_READ_POSITION_PREIMAGE = 3,
+    NEO_GUEST_BVH_LEAF_READ_OBJECT_PREIMAGE = 4,
+    NEO_GUEST_BVH_LEAF_READ_LINK_PREIMAGE = 5,
+} NeoGuestBvhLeafReadKind;
+
+typedef int32_t (*NeoGuestBvhLeafRead)(void* userdata, uint32_t kind, uint64_t address,
+                                      uint8_t* output, size_t size);
+
+/* Flags carry original compute user SGPR 15. Validate uses the original inline work upload.
+ * Prepare requires matching ordered work and retired typed resources. */
+int32_t neo_renderer_validate_guest_bvh_leaf(
+    const NeoGuestBvhDispatchRequest* request, uint32_t flags, const uint32_t* code,
+    size_t code_dwords, const uint8_t* work_upload, size_t work_bytes,
+    NeoGuestBvhLeafViews* output, char* error, size_t error_cap);
+int32_t neo_renderer_prepare_guest_bvh_leaf(
+    const NeoGuestBvhDispatchRequest* request, uint32_t flags, const uint32_t* code,
+    size_t code_dwords, const NeoGuestBvhLeafViews* expected, NeoGuestBvhLeafRead read,
+    void* userdata, NeoGuestBvhLeafPrepared* output, char* error, size_t error_cap);
+int32_t neo_renderer_guest_bvh_leaf_write_ranges(
+    const NeoGuestBvhLeafPlan* plan, NeoGuestBufferRange* output, size_t range_count,
+    char* error, size_t error_cap);
+/* Verified output bytes are packed in write-range order. The caller owns publication. */
+int32_t neo_renderer_execute_guest_bvh_leaf(
+    NeoRenderer* renderer, const NeoGuestBvhLeafPlan* plan, uint8_t* output, size_t output_bytes,
+    char* error, size_t error_cap);
+void neo_renderer_destroy_guest_bvh_leaf_plan(NeoGuestBvhLeafPlan* plan);
+#endif
+
+#ifdef NEO_RENDERER_HAS_GUEST_BVH_SORT
+/* Check the sort range, then return only the sorted records after the native fence. */
+int32_t neo_renderer_validate_guest_bvh_sort(
+    const NeoGuestBvhDispatchRequest* request, const uint32_t* code, size_t code_dwords,
+    NeoGuestBufferRange* output, char* error, size_t error_cap);
+int32_t neo_renderer_execute_guest_bvh_sort(
+    NeoRenderer* renderer, const NeoGuestBvhDispatchRequest* request, const uint32_t* code,
+    size_t code_dwords, NeoGuestCullRead read, void* userdata, uint64_t expected_output_guest_va,
+    uint8_t* output, size_t output_bytes, char* error, size_t error_cap);
+#endif
+
+#ifdef NEO_RENDERER_HAS_GUEST_RGB10_CLEAR
+/* Clear the validated portion of an ordered guest-tiled RGB10A2 allocation.
+ * On success, storage contains the updated allocation with untouched bytes preserved. */
+int32_t neo_renderer_validate_guest_rgb10_clear(
+    const NeoGuestImageOpRequest* request, const uint32_t* code, size_t code_dwords,
+    NeoGuestCullRead read, void* userdata, NeoGuestBufferRange* output, char* error, size_t error_cap);
+int32_t neo_renderer_execute_guest_rgb10_clear(
+    NeoRenderer* renderer, const NeoGuestImageOpRequest* request, const uint32_t* code,
+    size_t code_dwords, NeoGuestCullRead read, void* userdata, uint8_t* storage, size_t storage_bytes,
+    char* error, size_t error_cap);
+#endif
+
+#ifdef NEO_RENDERER_HAS_GUEST_STENCIL_MATERIAL
+typedef struct NeoGuestStencilMaterialViews {
+    NeoGuestBufferRange depth, htile, stencil;
+    NeoGuestBufferRange colors[4], dcc[4];
+} NeoGuestStencilMaterialViews;
+
+typedef struct NeoGuestStencilMaterialPlanes {
+    const uint8_t* linear_z;
+    size_t linear_z_bytes;
+    const uint8_t* tiled_stencil;
+    size_t tiled_stencil_bytes;
+    uint8_t* colors[4];
+    size_t color_bytes;
+} NeoGuestStencilMaterialPlanes;
+
+/* Resolve a checked material dispatch against ordered, initialized attachments.
+ * Colors are tightly packed RGBA8 in descriptor order and change together on
+ * success. The caller owns guest color/DCC writeback and depth/HTILE decoding. */
+int32_t neo_renderer_validate_guest_stencil_material(
+    const NeoGuestImageOpRequest* request, const uint32_t* code, size_t code_dwords,
+    NeoGuestCullRead read, void* userdata, NeoGuestStencilMaterialViews* output,
+    char* error, size_t error_cap);
+int32_t neo_renderer_execute_guest_stencil_material(
+    NeoRenderer* renderer, const NeoGuestImageOpRequest* request, const uint32_t* code,
+    size_t code_dwords, NeoGuestCullRead read, void* userdata,
+    const NeoGuestStencilMaterialPlanes* planes, char* error, size_t error_cap);
+#endif
+
 #ifdef NEO_RENDERER_HAS_GUEST_DEPTH_ATLAS
 typedef struct NeoGuestDepthAtlasRequest {
     uint32_t struct_size;
@@ -566,6 +844,23 @@ int32_t neo_renderer_execute_guest_depth_atlas(
     const uint32_t* gs, size_t gs_dwords, const uint32_t* ps, size_t ps_dwords,
     NeoGuestCullRead read, void* userdata, uint8_t* depth, size_t depth_bytes,
     char* error, size_t error_cap);
+#ifdef NEO_RENDERER_HAS_GUEST_DEPTH_ATLAS_TABLE
+typedef struct NeoGuestDepthAtlasTableRequest {
+    uint32_t struct_size;
+    uint32_t vertex_count;
+    uint32_t gs_user_data[11];
+} NeoGuestDepthAtlasTableRequest;
+
+int32_t neo_renderer_validate_guest_depth_atlas_table(
+    NeoRenderer* renderer, const NeoGuestDepthAtlasTableRequest* request,
+    const uint32_t* gs, size_t gs_dwords, const uint32_t* ps, size_t ps_dwords,
+    NeoGuestCullRead read, void* userdata, char* error, size_t error_cap);
+int32_t neo_renderer_execute_guest_depth_atlas_table(
+    NeoRenderer* renderer, const NeoGuestDepthAtlasTableRequest* request,
+    const uint32_t* gs, size_t gs_dwords, const uint32_t* ps, size_t ps_dwords,
+    NeoGuestCullRead read, void* userdata, uint8_t* depth, size_t depth_bytes,
+    char* error, size_t error_cap);
+#endif
 #endif
 
 #ifdef NEO_RENDERER_HAS_GUEST_COLOR_ATLAS
@@ -1025,6 +1320,18 @@ int32_t neo_renderer_execute_guest_visibility(
 /* The returned data is borrowed until this output is destroyed. */
 int32_t neo_renderer_guest_visibility_write(
     const NeoGuestVisibilityOutput* output, size_t index, NeoGuestVisibilityWrite* write);
+#define NEO_RENDERER_HAS_GUEST_VISIBILITY_INDEXED_RECEIPTS 1
+typedef struct NeoGuestVisibilityIndexedReceipt {
+    uint64_t instance_word_va;
+    NeoGuestBufferRange remap;
+    uint32_t instances;
+    uint32_t reserved;
+} NeoGuestVisibilityIndexedReceipt;
+/* Both ranges belong to one verified native producer. The caller still needs
+ * to prove their latest-writer ownership when committing the queue. */
+size_t neo_renderer_guest_visibility_indexed_receipt_count(const NeoGuestVisibilityOutput* output);
+int32_t neo_renderer_guest_visibility_indexed_receipt(
+    const NeoGuestVisibilityOutput* output, size_t index, NeoGuestVisibilityIndexedReceipt* receipt);
 void neo_renderer_destroy_guest_visibility_output(NeoGuestVisibilityOutput* output);
 #endif
 
@@ -1958,7 +2265,7 @@ int32_t neo_renderer_execute_guest_world_mrt(
     NeoRenderer* renderer, const NeoGuestWorldMrtDraw* draw,
     const NeoGuestWorldMrtPlanes* planes, char* error, size_t error_cap);
 
-#ifdef NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED
+#if defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED) || defined(NEO_RENDERER_HAS_GUEST_WORLD_MRT_INDEXED)
 typedef struct NeoGuestWorldMrtPlanesAceGrouped {
     uint8_t* colors[3];
     size_t color_bytes;
@@ -1967,14 +2274,56 @@ typedef struct NeoGuestWorldMrtPlanesAceGrouped {
     uint8_t* tiled_stencil;
     size_t tiled_stencil_bytes;
 } NeoGuestWorldMrtPlanesAceGrouped;
+#endif
 
+#ifdef NEO_RENDERER_HAS_GUEST_WORLD_MRT_ACE_GROUPED
 /* Replays the checked three-target draw with the arena whose ACE visibility
  * publication supplied the indirect arguments and remap. Supply 1 through 4096
  * retired remap ranges from that generation. The reader must supply only checked
- * ordered inputs. */
+ * ordered inputs. GS907E with PSC94D uses the same entry point and requires a
+ * single inline point and an ordered range covering its first 64 remap bytes. */
 int32_t neo_renderer_execute_guest_world_mrt_ace_grouped(
     NeoRenderer* renderer, const NeoGuestWorldMrtDraw* draw, NeoGuestBufferRange arena,
     const NeoGuestBufferRange* remaps, size_t remap_count,
+    const NeoGuestWorldMrtPlanesAceGrouped* planes, char* error, size_t error_cap);
+#endif
+
+#ifdef NEO_RENDERER_HAS_GUEST_WORLD_MRT_INDEXED
+#define NEO_GUEST_WORLD_MRT_INDEXED_READ_IMMUTABLE 0u
+#define NEO_GUEST_WORLD_MRT_INDEXED_READ_RETIRED_REMAP 1u
+#define NEO_GUEST_WORLD_MRT_INDEXED_READ_IMAGE 2u
+
+typedef int32_t (*NeoGuestWorldMrtIndexedRead)(
+    void* userdata, uint32_t kind, uint64_t address, uint8_t* output, size_t size);
+
+typedef struct NeoGuestWorldMrtIndexedRequest {
+    uint32_t struct_size;
+    uint32_t reserved;
+    uint32_t arguments[5];
+    uint32_t gs_user_data[8];
+    uint32_t ps_user_data[8];
+    NeoGuestBufferRange remap;
+} NeoGuestWorldMrtIndexedRequest;
+
+typedef struct NeoGuestWorldMrtIndexedDraw {
+    const NeoGuestWorldMrtIndexedRequest* request;
+    const uint32_t* gs;
+    size_t gs_dwords;
+    const uint32_t* ps;
+    size_t ps_dwords;
+    const uint8_t* indices;
+    size_t index_bytes;
+    NeoGuestWorldMrtIndexedRead read;
+    void* userdata;
+} NeoGuestWorldMrtIndexedDraw;
+
+/* Replays the verified three-instance GS7756/PS390E or GS2897/PSB591 draw.
+ * Supply checked single-sample raster state, its original 12 or 96 index
+ * bytes, and the exact retired 12-byte remap from the same generation. The
+ * callback returns one on success and reads only checked ordered ranges.
+ * All five initialized host attachment planes update after fenced readback. */
+int32_t neo_renderer_execute_guest_world_mrt_indexed(
+    NeoRenderer* renderer, const NeoGuestWorldMrtIndexedDraw* draw,
     const NeoGuestWorldMrtPlanesAceGrouped* planes, char* error, size_t error_cap);
 #endif
 
@@ -2131,6 +2480,21 @@ int32_t neo_renderer_execute_guest_tile_list(
 void neo_renderer_destroy_guest_tile_list(NeoGuestTileListPlan* plan);
 #endif
 
+#ifdef NEO_RENDERER_HAS_GUEST_TILE_LIST_CLEAR
+typedef struct NeoGuestTileListClearPlan NeoGuestTileListClearPlan;
+/* The reader supplies the original SRT and the row pitch from the completed DMA.
+ * The output array has two ranges in original SRT order. */
+int32_t neo_renderer_prepare_guest_tile_list_clear(
+    const NeoGuestImageOpRequest* request, const uint32_t* code, size_t code_dwords,
+    NeoGuestCullRead read, void* userdata, NeoGuestTileListClearPlan** plan,
+    NeoGuestBufferRange output_ranges[2], char* error, size_t error_cap);
+int32_t neo_renderer_execute_guest_tile_list_clear(
+    NeoRenderer* renderer, const NeoGuestTileListClearPlan* plan,
+    uint8_t* counts, size_t counts_bytes, uint8_t* indices, size_t indices_bytes,
+    char* error, size_t error_cap);
+void neo_renderer_destroy_guest_tile_list_clear(NeoGuestTileListClearPlan* plan);
+#endif
+
 #ifdef NEO_RENDERER_HAS_GUEST_TILE_LIST_COLOR
 typedef struct NeoGuestTileListColorPlan NeoGuestTileListColorPlan;
 int32_t neo_renderer_prepare_guest_tile_list_color(
@@ -2155,6 +2519,38 @@ int32_t neo_renderer_execute_guest_tile_list_stencil(
     const uint8_t* linear_z, size_t linear_z_bytes, uint8_t* tiled_stencil,
     size_t tiled_stencil_bytes, char* error, size_t error_cap);
 void neo_renderer_destroy_guest_tile_list_stencil(NeoGuestTileListStencilPlan* plan);
+#endif
+
+#ifdef NEO_RENDERER_HAS_GUEST_TILE_LIST_SETUP
+typedef struct NeoGuestTileListSetupPlan NeoGuestTileListSetupPlan;
+/* The ordered reader supplies the original SRT. The five ranges are returned
+ * in SRT order. */
+int32_t neo_renderer_prepare_guest_tile_list_setup(
+    const NeoGuestImageOpRequest* request, const uint32_t* code, size_t code_dwords,
+    NeoGuestCullRead read, void* userdata, NeoGuestTileListSetupPlan** plan,
+    NeoGuestBufferRange output_ranges[5], char* error, size_t error_cap);
+/* Supply five exact storage ranges in SRT order. The first two contain their
+ * ordered argument-record preimages. All five are updated only on success. */
+int32_t neo_renderer_execute_guest_tile_list_setup(
+    NeoRenderer* renderer, const NeoGuestTileListSetupPlan* plan,
+    const NeoGuestWorklistBuffer* storage, size_t storage_count, char* error, size_t error_cap);
+void neo_renderer_destroy_guest_tile_list_setup(NeoGuestTileListSetupPlan* plan);
+#endif
+
+#ifdef NEO_RENDERER_HAS_GUEST_TILE_LIST_RASTER_SETUP
+typedef struct NeoGuestTileListRasterSetupPlan NeoGuestTileListRasterSetupPlan;
+/* The reader supplies the ordered SRT and viewport fields. Output ranges
+ * are the argument records, count rows and physical tile image in that order. */
+int32_t neo_renderer_prepare_guest_tile_list_raster_setup(
+    const NeoGuestImageOpRequest* request, const uint32_t* code, size_t code_dwords,
+    NeoGuestCullRead read, void* userdata, NeoGuestTileListRasterSetupPlan** plan,
+    NeoGuestBufferRange output_ranges[3], char* error, size_t error_cap);
+/* Supply the ordered preimage of each complete range, with storage_count == 3.
+ * All three buffers are updated only on success, preserving untouched bytes. */
+int32_t neo_renderer_execute_guest_tile_list_raster_setup(
+    NeoRenderer* renderer, const NeoGuestTileListRasterSetupPlan* plan,
+    const NeoGuestWorklistBuffer* storage, size_t storage_count, char* error, size_t error_cap);
+void neo_renderer_destroy_guest_tile_list_raster_setup(NeoGuestTileListRasterSetupPlan* plan);
 #endif
 
 #ifdef NEO_RENDERER_HAS_GUEST_DOWNSAMPLE

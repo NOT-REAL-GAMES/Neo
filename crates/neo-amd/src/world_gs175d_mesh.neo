@@ -1,0 +1,151 @@
+// GS175D selector zero visits consecutive mesh clusters for each object.
+kernel fn world_gs175d_mesh(global u32* mesh, global u32* packed, global u32* foliage,
+                           global u32* result, u32 mesh_bytes, u32 packed_bytes,
+                           u32 points, u32 clusters, u32 foliage_rows, u32 atlas_width,
+                           u32 atlas_attributes0, u32 atlas_attributes1) {
+    let point: u32 = thread_id().x;
+    if (point >= points) { return; }
+    let output: u32 = point * 2u;
+    let previous_object: bool = point >= clusters;
+    let atlas_attributes: u32 = previous_object ? atlas_attributes1 : atlas_attributes0;
+    if ((mesh[0] & 0x1ffffu) != clusters || (atlas_attributes & 0x80000000u) == 0u ||
+        atlas_width != 256u) {
+        result[output] = 1u;
+        return;
+    }
+    let primitive_base: u32 = 12u + 16u * clusters;
+    let primitive_count: u32 = mesh[1];
+    if (primitive_base > mesh_bytes || primitive_count > (mesh_bytes - primitive_base) / 4u) {
+        result[output] = 2u;
+        return;
+    }
+    let cluster: u32 = 3u + 4u * (previous_object ? point - clusters : point);
+    let counts: u32 = mesh[cluster];
+    let offsets: u32 = mesh[cluster + 1u];
+    let triangles: u32 = ((counts >> 7u) & 127u) + 1u;
+    let vertices: u32 = (counts & 127u) + 1u;
+    let first_triangle: u32 = (offsets >> 16u) | ((counts << 1u) & 0x10000u);
+    if (first_triangle + triangles > primitive_count) {
+        result[output] = 3u;
+        return;
+    }
+    for (u32 i = 0u; i < triangles; ++i) {
+        let value: u32 = mesh[primitive_base / 4u + first_triangle + i];
+        if ((value & 127u) >= vertices || ((value >> 7u) & 127u) >= vertices ||
+            ((value >> 14u) & 127u) >= vertices) {
+            result[output] = 3u;
+            return;
+        }
+    }
+
+    let first_vertex: u32 = (offsets & 0xffffu) | ((counts << 2u) & 0x10000u);
+    let index_base: u32 = primitive_base + primitive_count * 4u + first_vertex * 2u;
+    if (((index_base + 2u * vertices + 3u) & 0xfffffffcu) > mesh_bytes) {
+        result[output] = 4u;
+        return;
+    }
+    let uv_format: u32 = packed[3] & 15u;
+    if ((packed[0] & 15u) != 2u || (packed[1] & 15u) != 6u ||
+        (packed[2] & 15u) != 1u || (uv_format != 2u && uv_format != 8u) ||
+        (packed[6] & 15u) != 6u || (packed[8] & 15u) != 5u ||
+        packed[27] > 1u) {
+        result[output] = 5u;
+        return;
+    }
+    for (u32 i = 24u; i < 32u; ++i) {
+        if ((packed[i] & 0x7f800000u) == 0x7f800000u) {
+            result[output] = 5u;
+            return;
+        }
+    }
+    u32 joint_mask = 0u;
+    for (u32 i = 0u; i < vertices; ++i) {
+        let address: u32 = index_base + 2u * i;
+        let word: u32 = mesh[address / 4u];
+        let vertex: u32 = ((address & 2u) == 0u ? word : word >> 16u) & 0xffffu;
+        u32 weights = 0u;
+        u32 joints = 0u;
+        for (u32 stream = 0u; stream < 6u; ++stream) {
+            let slot: u32 = stream < 4u ? stream : stream == 4u ? 6u : 8u;
+            let record: u32 = packed[slot];
+            let float_uv: bool = slot == 3u && uv_format == 2u;
+            let width: u32 = slot == 0u || float_uv ? 8u : 4u;
+            let stride: u32 = (record >> 3u) & 60u;
+            let offset: u32 = ((record >> 7u) & 0xfffffffcu) + vertex * stride;
+            if (stride < width || offset + width > packed_bytes) {
+                result[output] = 6u;
+                return;
+            }
+            if (float_uv && ((packed[offset / 4u] & 0x7f800000u) == 0x7f800000u ||
+                (packed[offset / 4u + 1u] & 0x7f800000u) == 0x7f800000u)) {
+                result[output] = 6u;
+                return;
+            }
+            // The red byte selects an 80-byte foliage row. Its first byte
+            // controls how many child rows are read from the same descriptor.
+            if (slot == 1u) {
+                let color: u32 = packed[offset / 4u];
+                let row: u32 = color & 255u;
+                if (row >= foliage_rows || ((color >> 16u) & 255u) >= atlas_width) {
+                    result[output] = 7u;
+                    return;
+                }
+                let count: u32 = foliage[row * 20u] & 255u;
+                let children: u32 = foliage[row * 20u + 1u];
+                if (count > 2u || (count > 0u && (children & 255u) >= foliage_rows) ||
+                    (count == 2u && ((children >> 8u) & 255u) >= foliage_rows)) {
+                    result[output] = 7u;
+                    return;
+                }
+            }
+            if (slot == 6u) { weights = packed[offset / 4u]; }
+            if (slot == 8u) { joints = packed[offset / 4u]; }
+        }
+        let primary_weight: u32 = weights & 255u;
+        let secondary_weight: u32 = (weights >> 8u) & 255u;
+        let primary_joint: u32 = joints & 255u;
+        let secondary_joint: u32 = (joints >> 8u) & 255u;
+        if ((weights >> 16u) != 0u || primary_weight == 0u ||
+            primary_weight + secondary_weight != 255u || primary_joint == 0u || primary_joint >= 32u ||
+            (secondary_weight != 0u && (secondary_joint == 0u || secondary_joint >= 32u))) {
+            result[output] = 8u;
+            return;
+        }
+        joint_mask = joint_mask | (1u << primary_joint);
+        if (secondary_weight != 0u) { joint_mask = joint_mask | (1u << secondary_joint); }
+    }
+    result[output] = 0u;
+    result[output + 1u] = joint_mask;
+}
+
+// Current and previous fallback indices are read from the immutable object
+// record; the returned scene rows include the checked joint index.
+kernel fn world_gs175d_select_poses(global u32* result, u32 remap, u32 object_rows,
+                                   u32 current, u32 previous, u32 fallback_current,
+                                   u32 fallback_previous, u32 pose_rows, u32 joint) {
+    let row: u32 = remap & 0xffffu;
+    let current_base: u32 = current == 0xffffffffu ? fallback_current : current;
+    let previous_base: u32 = previous == 0xffffffffu ? fallback_previous : previous;
+    if (row >= object_rows || joint == 0u || joint >= 32u || pose_rows <= joint ||
+        current_base >= pose_rows - joint || previous_base >= pose_rows - joint) { return; }
+    result[0] = row;
+    result[1] = current_base + joint;
+    result[2] = previous_base + joint;
+}
+
+// Both wind records can select original volume, wind and decal branches.
+// The observed 4-row decal and quadrant domains allow a fixed upper union.
+kernel fn world_gs175d_select_images(global u32* wind, global u32* quadrants,
+                                     global u32* decals, global u32* result,
+                                     u32 wind_rows, u32 texture_slots) {
+    if (wind[0] > 2u || wind[170] > 2u || wind[71] > wind_rows ||
+        wind[241] > wind_rows) { return; }
+    for (u32 i = 0u; i < 4u; ++i) {
+        let quadrant: u32 = quadrants[i + 2u];
+        let decal: u32 = decals[i * 36u + 35u];
+        if (quadrant >= texture_slots || decal >= texture_slots) { return; }
+        result[1u + i] = quadrant;
+        result[5u + i] = decal;
+    }
+    result[0] = 0u;
+}

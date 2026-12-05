@@ -1,0 +1,31 @@
+kernel fn table_walk(global u32* slab, global u32* roots, global u32* results,
+                     u32 base_low, u32 base_high, u32 slab_bytes, u32 count) {
+    let row: u32 = block_id().x * block_dim().x + thread_id().x;
+    if (row >= count) { return; }
+
+    let pair: u32 = row * 2u;
+    let low: u32 = roots[pair];
+    let high: u32 = roots[pair + 1u];
+    let value: u32 = 0u;
+    let valid: u32 = 1u;
+    for (u32 level = 0u; level < 3u; ++level) {
+        let width: u32 = level < 2u ? 8u : 4u;
+        let borrow: u32 = low < base_low ? 1u : 0u;
+        let offset: u32 = low - base_low;
+        if (high < base_high || high - base_high != borrow || slab_bytes < width ||
+            offset > slab_bytes - width || (low & (width - 1u)) != 0u) {
+            valid = 0u;
+        }
+        if (valid != 0u) {
+            let index: u32 = offset >> 2u;
+            if (level < 2u) {
+                low = slab[index];
+                high = slab[index + 1u];
+            } else {
+                value = slab[index];
+            }
+        }
+    }
+    results[pair] = valid;
+    results[pair + 1u] = value;
+}
