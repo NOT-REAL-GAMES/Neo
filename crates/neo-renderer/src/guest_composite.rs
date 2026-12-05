@@ -1,5 +1,5 @@
 use crate::guest_rectangle::{
-    DESCRIPTOR_TABLE_BYTES, METADATA_BYTES, Snapshot, data_range, invalid, read_target,
+    DESCRIPTOR_TABLE_BYTES, METADATA_BYTES, Snapshot, data_range, invalid, read_target_unless_wrapped,
     snapshot_at, target_with_image, validate_vertex_fetch, word,
 };
 use crate::{Failure, GPU_ERROR, NeoGuestCompositeRequest, guest_draw};
@@ -102,7 +102,7 @@ pub fn execute(
     snapshots: &[Snapshot<'_>],
     sampled: &[u8],
     previous: &[u8],
-) -> Result<Vec<u8>, Failure> {
+) -> Result<Option<Vec<u8>>, Failure> {
     if [
         request.gs_rsrc1,
         request.gs_rsrc2,
@@ -132,7 +132,7 @@ pub fn execute(
     )
     .map_err(invalid)?;
     let gpu = |message| (GPU_ERROR, message);
-    let texture = upload.bind(device).map_err(gpu)?;
+    let texture = upload.bind_in_place(device).map_err(gpu)?;
     let replacement: [u8; TSHARP_BYTES] =
         std::array::from_fn(|index| texture.descriptor[index / 4].to_le_bytes()[index % 4]);
     let address = request
@@ -203,5 +203,5 @@ pub fn execute(
         )
     }
     .map_err(gpu)?;
-    read_target(&mut target, &layout).map_err(gpu)
+    read_target_unless_wrapped(&mut target, &layout, previous).map_err(gpu)
 }

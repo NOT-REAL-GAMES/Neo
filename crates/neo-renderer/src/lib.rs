@@ -414,7 +414,8 @@ mod platform {
             _: &[u32],
             _: &[u32],
             _: &[u8],
-        ) -> Result<Vec<u8>, Failure> {
+            _: &mut [u8],
+        ) -> Result<Option<Vec<u8>>, Failure> {
             Err((UNAVAILABLE, "Neo requires Linux on x86-64".into()))
         }
     }
@@ -694,16 +695,20 @@ pub unsafe extern "C" fn neo_renderer_execute_guest_draw(
         let gs = unsafe { gs.cast::<[u32; GUEST_DRAW_GS_DWORDS]>().read() };
         let ps = unsafe { ps.cast::<[u32; GUEST_DRAW_PS_DWORDS]>().read() };
         let vertex = unsafe { std::slice::from_raw_parts(vertex, vertex_bytes) }.to_vec();
+        let image = unsafe { std::slice::from_raw_parts_mut(rgba8, rgba_bytes) };
         let frame = renderer
             .platform
-            .execute_guest_draw(&request, &gs, &ps, &vertex)?;
-        if frame.len() != rgba_bytes {
-            return Err((
-                INTERNAL_ERROR,
-                "guest draw returned an invalid image".into(),
-            ));
+            .execute_guest_draw(&request, &gs, &ps, &vertex, image)?;
+        // `None`: the draw rendered into the caller's pixels directly.
+        if let Some(frame) = frame {
+            if frame.len() != rgba_bytes {
+                return Err((
+                    INTERNAL_ERROR,
+                    "guest draw returned an invalid image".into(),
+                ));
+            }
+            image.copy_from_slice(&frame);
         }
-        unsafe { ptr::copy_nonoverlapping(frame.as_ptr(), rgba8, rgba_bytes) };
         Ok(())
     })
 }
@@ -974,10 +979,13 @@ pub unsafe extern "C" fn neo_renderer_execute_guest_composite(
             let image = guest_composite::execute(
                 device, &request, &gs, &ps, &resources, sampled, previous,
             )?;
-            if image.len() != pixels {
-                return Err((INTERNAL_ERROR, "incomplete composite readback".into()));
+            // `None`: the draw rendered into the caller's pixels directly.
+            if let Some(image) = image {
+                if image.len() != pixels {
+                    return Err((INTERNAL_ERROR, "incomplete composite readback".into()));
+                }
+                unsafe { ptr::copy_nonoverlapping(image.as_ptr(), rgba8, pixels) };
             }
-            unsafe { ptr::copy_nonoverlapping(image.as_ptr(), rgba8, pixels) };
             Ok(())
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]

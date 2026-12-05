@@ -191,10 +191,13 @@ pub unsafe extern "C" fn neo_renderer_execute_guest_strip(
                 &inputs.textures,
                 previous,
             )?;
-            if image.len() != pixels {
-                return Err((INTERNAL_ERROR, "incomplete strip readback".into()));
+            // `None`: the draw rendered into the caller's pixels directly.
+            if let Some(image) = image {
+                if image.len() != pixels {
+                    return Err((INTERNAL_ERROR, "incomplete strip readback".into()));
+                }
+                unsafe { ptr::copy_nonoverlapping(image.as_ptr(), rgba, pixels) };
             }
-            unsafe { ptr::copy_nonoverlapping(image.as_ptr(), rgba, pixels) };
             Ok(())
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]

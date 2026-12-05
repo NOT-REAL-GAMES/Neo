@@ -210,6 +210,9 @@ pub(super) fn target_with_image<'d>(
         return Err("native target initialization must cover the full image".into());
     }
     if layout.row_pitch() as usize == logical_pitch {
+        if let Some(target) = wrap_image(device, layout, rgba) {
+            return Ok(target);
+        }
         return device.alloc_initialized(rgba, DOMAIN_GTT);
     }
     let mut target = device.alloc(layout.byte_size(), DOMAIN_GTT)?;
@@ -221,6 +224,54 @@ pub(super) fn target_with_image<'d>(
         dst[..logical_pitch].copy_from_slice(src);
     }
     Ok(target)
+}
+
+/// Renders straight into the caller's pixels when they are whole pages of anonymous memory.
+/// A full 3840 x 2160 target is 33 MiB: allocating, uploading and reading back a copy of it for
+/// every draw costs far more than the draw itself. Callers own the image for the whole call and
+/// every draw waits for its fence before returning, so the GPU is the only writer meanwhile.
+pub(super) fn wrap_image<'d>(
+    device: &'d Device,
+    layout: &gfx::LinearRgba8Target,
+    rgba: &[u8],
+) -> Option<Buffer<'d>> {
+    const PAGE: usize = 4096;
+    // NEO_RENDERER_COPY_TARGETS=1 restores the copying path, for comparisons.
+    static COPY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *COPY.get_or_init(|| std::env::var_os("NEO_RENDERER_COPY_TARGETS").is_some()) {
+        return None;
+    }
+    let [width, _] = layout.extent();
+    if layout.row_pitch() as usize != width as usize * 4
+        || rgba.len() as u64 != layout.byte_size()
+        || rgba.is_empty()
+        || !rgba.len().is_multiple_of(PAGE)
+        || !rgba.as_ptr().addr().is_multiple_of(PAGE)
+    {
+        return None;
+    }
+    // The driver refuses memory it cannot pin (file-backed or shared mappings); those and any
+    // other failure fall back to the copying path.
+    unsafe { device.wrap_user_anywhere(rgba.as_ptr().cast_mut(), rgba.len() as u64) }.ok()
+}
+
+/// True when `target` is `image` itself, wrapped by `wrap_image`.
+pub(super) fn target_is_image(target: &Buffer<'_>, image: &[u8]) -> bool {
+    target.cpu_address() == image.as_ptr().addr()
+}
+
+/// Reads the target back unless it already is the caller's image.
+pub(super) fn read_target_unless_wrapped(
+    target: &mut Buffer<'_>,
+    layout: &gfx::LinearRgba8Target,
+    image: &[u8],
+) -> Result<Option<Vec<u8>>, String> {
+    if target_is_image(target, image) {
+        // Still establishes that no submission owns the pages.
+        target.try_bytes()?;
+        return Ok(None);
+    }
+    read_target(target, layout).map(Some)
 }
 
 pub(super) fn read_target(
@@ -253,10 +304,14 @@ pub(super) fn read_target_into(
     if image.len() != logical_pitch * height as usize {
         return Err("native target readback must cover the full image".into());
     }
+    let wrapped = target_is_image(target, image);
     let source = target
         .try_bytes()?
         .get(..layout.byte_size() as usize)
         .ok_or("native target mapping is smaller than its layout")?;
+    if wrapped {
+        return Ok(());
+    }
     let pitch = layout.row_pitch() as usize;
     if pitch == logical_pitch {
         image.copy_from_slice(source);

@@ -1,7 +1,7 @@
 use crate::guest_composite::{check_object_constants, patch_resource, qword};
 use crate::guest_draw::shader_digest;
 use crate::guest_rectangle::{
-    DESCRIPTOR_TABLE_BYTES, METADATA_BYTES, Snapshot, data_range, invalid, read_target,
+    DESCRIPTOR_TABLE_BYTES, METADATA_BYTES, Snapshot, data_range, invalid, read_target_unless_wrapped,
     snapshot_at, target_with_image, validate_vertex_fetch, word,
 };
 use crate::{Failure, GPU_ERROR, NeoGuestStripRequest, guest_draw};
@@ -199,7 +199,7 @@ pub(super) fn execute(
     snapshots: &[Snapshot<'_>],
     textures: &[StripTexture<'_>],
     previous: &[u8],
-) -> Result<Vec<u8>, Failure> {
+) -> Result<Option<Vec<u8>>, Failure> {
     let ValidatedStrip { profile, samples } = validate(request, gs, ps, snapshots, textures)?;
     let gs_rsrc1 = (request.gs_rsrc1 & !0x3f) | (STRIP_GS_VGPRS / 4 - 1);
     let ps_rsrc1 = (request.ps_rsrc1 & !0x3f) | (STRIP_PS_VGPRS / 4 - 1);
@@ -300,5 +300,5 @@ pub(super) fn execute(
         )
     }
     .map_err(gpu)?;
-    read_target(&mut target, &layout).map_err(gpu)
+    read_target_unless_wrapped(&mut target, &layout, previous).map_err(gpu)
 }

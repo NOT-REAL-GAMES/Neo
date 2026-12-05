@@ -283,8 +283,9 @@ impl Renderer {
         gs: &[u32],
         ps: &[u32],
         vertex: &[u8],
-    ) -> Result<Vec<u8>, Failure> {
-        guest_draw::execute(&self.gpu.dev, request, gs, ps, vertex)
+        image: &mut [u8],
+    ) -> Result<Option<Vec<u8>>, Failure> {
+        guest_draw::execute(&self.gpu.dev, request, gs, ps, vertex, image)
     }
 }
 

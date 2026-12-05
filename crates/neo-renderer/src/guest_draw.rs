@@ -99,7 +99,8 @@ pub fn execute(
     gs: &[u32],
     ps: &[u32],
     vertex: &[u8],
-) -> Result<Vec<u8>, Failure> {
+    image: &mut [u8],
+) -> Result<Option<Vec<u8>>, Failure> {
     if [
         request.gs_rsrc1,
         request.gs_rsrc2,
@@ -124,9 +125,15 @@ pub fn execute(
     let ps = lower_shader(ps, request.ps_rsrc1)?;
     let gpu_error = |error| (GPU_ERROR, error);
     let layout = gfx::LinearRgba8Target::new(request.width, request.height).map_err(gpu_error)?;
-    let mut target = device
-        .alloc(layout.byte_size(), DOMAIN_GTT)
-        .map_err(gpu_error)?;
+    // Renders into the caller's image itself when it is whole pages; `None` then tells the
+    // caller that there is nothing to copy back.
+    let mut target = match crate::guest_rectangle::wrap_image(device, &layout, image) {
+        Some(target) => target,
+        None => device
+            .alloc(layout.byte_size(), DOMAIN_GTT)
+            .map_err(gpu_error)?,
+    };
+    let wrapped = crate::guest_rectangle::target_is_image(&target, image);
     let mut geometry = device.alloc(4096, DOMAIN_GTT).map_err(gpu_error)?;
     let mut pixel = device.alloc(4096, DOMAIN_GTT).map_err(gpu_error)?;
     let mut vertex_data = device
@@ -156,6 +163,11 @@ pub fn execute(
     }
     .map_err(gpu_error)?;
 
+    if wrapped {
+        // Establishes that the draw has retired and no submission owns the pages.
+        target.try_bytes().map_err(gpu_error)?;
+        return Ok(None);
+    }
     let logical_pitch = request.width as usize * 4;
     let pitch = layout.row_pitch() as usize;
     let mut frame = Vec::with_capacity(logical_pitch * request.height as usize);
@@ -166,7 +178,7 @@ pub fn execute(
     {
         frame.extend_from_slice(&row[..logical_pitch]);
     }
-    Ok(frame)
+    Ok(Some(frame))
 }
 
 #[cfg(test)]
