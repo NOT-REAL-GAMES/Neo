@@ -1,0 +1,56 @@
+// Checks offsets for the sparse geometry rows before guest memory is staged.
+kernel fn world_palette_select(global u32* result, u32 record, u32 stage, u32 records,
+                               u32 control) {
+    u32 selected = record;
+    if (stage == 1u) { selected = record & 0xffffu; }
+    if (stage == 5u) {
+        if ((record & 0xf8000000u) != 0x10000000u) { return; }
+        selected = record & 0x3ffu;
+    }
+    if (stage == 6u) {
+        // PS129B treats all-ones as neither a decal nor a fallback row.
+        if (record == 0xffffffffu) {
+            result[0] = 0u;
+            result[1] = 0xffffffffu;
+            return;
+        }
+        if ((record & 0x8000u) != 0u) { return; }
+        selected = record & 0xffffu;
+    }
+    if (stage == 7u) { selected = record >> 16u; }
+    if (stage == 8u) {
+        let magnitude: u32 = record & 0x7fffffffu;
+        if (magnitude != 0u &&
+            (record == magnitude || magnitude < 0x00800000u || magnitude >= 0x7f800000u)) { return; }
+        selected = magnitude == 0u ? 1u : 0u;
+    }
+    if (stage == 2u) {
+        let mode: u32 = control & 0x7fffffffu;
+        if (mode >= 0x7f800000u) { return; }
+        if (control != mode && mode != 0u) {
+            // The GS can flush a negative subnormal to signed zero before this comparison.
+            if (mode < 0x00800000u) { return; }
+            result[0] = 0u;
+            result[1] = 0xffffffffu;
+            return;
+        }
+        let row: u32 = record >> 16u;
+        if (mode >= 0x40800000u || row >= records) { return; }
+        let exponent: u32 = mode >> 23u;
+        let component: u32 = exponent < 127u ? 0u : ((mode & 0x7fffffu) | 0x800000u) >> (150u - exponent);
+        selected = row * 96u + component * 12u;
+    } else {
+        if (stage == 4u) {
+            let fallback: u32 = record & 0x7fffffffu;
+            if (fallback >= 0x7f800000u ||
+                (record != fallback && fallback != 0u && fallback < 0x00800000u)) { return; }
+            selected = (record == fallback || fallback == 0u) ? record : control;
+            let magnitude: u32 = selected & 0x7fffffffu;
+            if ((magnitude != 0u && selected != magnitude) || magnitude >= 0x47800000u) { return; }
+        } else {
+            if (selected >= records) { return; }
+        }
+    }
+    result[0] = 0u;
+    result[1] = selected;
+}
