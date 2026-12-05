@@ -2774,6 +2774,9 @@ int32_t neo_direct_packet(NeoDirect* direct, const uint32_t* words, size_t count
 int32_t neo_direct_bind(NeoDirect* direct, const NeoDirectProgram* program, uint32_t rsrc1, char* error,
                         size_t error_cap);
 void neo_direct_reset_state(NeoDirect* direct);
+/* Context registers return to the cleared state, then take values[i] at offsets[i]. */
+int32_t neo_direct_reset_context(NeoDirect* direct, const uint32_t* offsets, const uint32_t* values, size_t count,
+                                 char* error, size_t error_cap);
 int32_t neo_direct_write(NeoDirect* direct, uint64_t va, const uint32_t* words, size_t count, char* error,
                          size_t error_cap);
 int32_t neo_direct_copy(NeoDirect* direct, uint64_t source, uint64_t target, uint64_t bytes, char* error,

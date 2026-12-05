@@ -369,6 +369,27 @@ pub unsafe extern "C" fn neo_direct_reset_state(direct: *mut NeoDirect) {
     unsafe { (*direct).0.reset_state() };
 }
 
+/// The guest cleared its context registers or put back a saved set: they return to the cleared
+/// state and then take `values[i]` at `offsets[i]`.
+///
+/// # Safety
+/// `direct` is a live handle that no other call is using; `offsets` and `values` hold `count`
+/// words each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn neo_direct_reset_context(
+    direct: *mut NeoDirect,
+    offsets: *const u32,
+    values: *const u32,
+    count: usize,
+    error: *mut c_char,
+    error_cap: usize,
+) -> i32 {
+    let direct = unsafe { &mut (*direct).0 };
+    let pairs: Vec<(u32, u32)> =
+        unsafe { slice(offsets, count) }.iter().copied().zip(unsafe { slice(values, count) }.iter().copied()).collect();
+    unsafe { finish(direct.reset_context(&pairs), error, error_cap) }
+}
+
 /// Writes words to guest memory in command order.
 ///
 /// # Safety
