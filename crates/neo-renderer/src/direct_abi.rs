@@ -323,7 +323,8 @@ pub unsafe extern "C" fn neo_direct_set(
 }
 
 /// Passes a guest packet through. `kind`: 0 plain, 1 launches GPU work, 2 state that is kept and
-/// replayed under `key` when a new submission starts.
+/// replayed under `key` when a new submission starts, 3 an event that makes the pipeline write
+/// memory, which later ordering points wait for.
 ///
 /// # Safety
 /// `direct` is a live handle that no other call is using; `words` holds `count` words.
@@ -339,7 +340,11 @@ pub unsafe extern "C" fn neo_direct_packet(
 ) -> i32 {
     let direct = unsafe { &mut (*direct).0 };
     let words = unsafe { slice(words, count) };
-    let result = if kind == 2 { direct.sticky(key, words) } else { direct.packet(words, kind == 1) };
+    let result = match kind {
+        2 => direct.sticky(key, words),
+        3 => direct.event(words),
+        _ => direct.packet(words, kind == 1),
+    };
     unsafe { finish(result, error, error_cap) }
 }
 

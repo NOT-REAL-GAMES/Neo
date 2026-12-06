@@ -2768,7 +2768,8 @@ int32_t neo_direct_flush(NeoDirect* direct, char* error, size_t error_cap);
 /* bank: 0 context, 1 SH, 2 uconfig. */
 int32_t neo_direct_set(NeoDirect* direct, uint32_t bank, uint32_t offset, const uint32_t* values, size_t count,
                        char* error, size_t error_cap);
-/* kind: 0 plain, 1 launches GPU work, 2 state replayed under key at each new submission. */
+/* kind: 0 plain, 1 launches GPU work, 2 state replayed under key at each new submission, 3 an event
+   that makes the pipeline write memory. */
 int32_t neo_direct_packet(NeoDirect* direct, const uint32_t* words, size_t count, uint32_t kind, uint32_t key,
                           char* error, size_t error_cap);
 int32_t neo_direct_bind(NeoDirect* direct, const NeoDirectProgram* program, uint32_t rsrc1, char* error,
